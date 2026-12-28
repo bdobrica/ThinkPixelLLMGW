@@ -165,10 +165,18 @@ func (w *BillingQueueWorker) processItem(ctx context.Context, item interface{}, 
 			time.Sleep(backoff)
 		}
 
-		// Process the update
-		if err := w.service.AddUsage(ctx, update.APIKeyID, update.CostUSD); err != nil {
-			lastErr = err
-			logger.Error("Failed to add usage", "attempt", attempt, "error", err)
+		// Process the update using exact nano-USD when supported by the billing service.
+		var addErr error
+		if exact, ok := w.service.(interface {
+			AddUsageNanoUSD(ctx context.Context, apiKeyID string, costNanoUSD models.NanoUSD) error
+		}); ok {
+			addErr = exact.AddUsageNanoUSD(ctx, update.APIKeyID, update.CostNanoUSD)
+		} else {
+			addErr = w.service.AddUsage(ctx, update.APIKeyID, update.CostUSD)
+		}
+		if addErr != nil {
+			lastErr = addErr
+			logger.Error("Failed to add usage", "attempt", attempt, "error", addErr)
 			continue
 		}
 

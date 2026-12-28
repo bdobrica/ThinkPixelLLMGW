@@ -118,33 +118,88 @@ func (s *RedisBillingService) WithinBudget(ctx context.Context, apiKeyIDStr stri
 	return currentSpending < budget
 }
 
+var (
+	addUsageIfPresentScript = redis.NewScript(`
+		local key = KEYS[1]
+		local cost = tonumber(ARGV[1])
+		local ttl = tonumber(ARGV[2])
+
+		local raw = redis.call('GET', key)
+		if not raw then
+			return nil
+		end
+		if string.find(raw, '.', 1, true) then
+			return 'LEGACY'
+		end
+
+		local new_total = redis.call('INCRBY', key, cost)
+		redis.call('EXPIRE', key, ttl)
+		return new_total
+	`)
+
+	hydrateAndAddUsageScript = redis.NewScript(`
+		local key = KEYS[1]
+		local initial = tonumber(ARGV[1])
+		local cost = tonumber(ARGV[2])
+		local ttl = tonumber(ARGV[3])
+
+		if redis.call('EXISTS', key) == 0 then
+			redis.call('SET', key, initial, 'EX', ttl)
+		end
+
+		local new_total = redis.call('INCRBY', key, cost)
+		redis.call('EXPIRE', key, ttl)
+		return new_total
+	`)
+)
+
 // AddUsage adds cost to the running total in Redis
 func (s *RedisBillingService) AddUsage(ctx context.Context, apiKeyID string, costUSD float64) error {
 	costNanoUSD, err := models.NanoUSDFromFloat64(costUSD)
 	if err != nil {
 		return err
 	}
-	now := time.Now()
-	key := s.monthlyKey(apiKeyID, now.Year(), int(now.Month()))
+	return s.AddUsageNanoUSD(ctx, apiKeyID, costNanoUSD)
+}
 
-	// Increment cost atomically
-	script := redis.NewScript(`
-		local key = KEYS[1]
-		local cost = tonumber(ARGV[1])
-		local ttl = tonumber(ARGV[2])
-		
-		local current = tonumber(redis.call('GET', key)) or 0
-		local new_total = current + cost
-		
-		redis.call('SET', key, new_total, 'EX', ttl)
-		return new_total
-	`)
+// AddUsageNanoUSD adds exact integer nano-USD cost to the running total in Redis,
+// hydrating from PostgreSQL on a cache miss so Redis restarts/evictions cannot
+// reset persisted monthly spend.
+func (s *RedisBillingService) AddUsageNanoUSD(ctx context.Context, apiKeyID string, costNanoUSD models.NanoUSD) error {
+	now := time.Now().UTC()
+	year := now.Year()
+	month := int(now.Month())
+	key := s.monthlyKey(apiKeyID, year, month)
+	ttl := 60 * 24 * 60 * 60 // 60 days in seconds
 
-	// Keep data for 2 months
-	ttl := int((60 * 24 * 60 * 60)) // 60 days in seconds
+	res, err := addUsageIfPresentScript.Run(ctx, s.redis, []string{key}, int64(costNanoUSD), ttl).Result()
+	if err == nil {
+		if str, ok := res.(string); ok && str == "LEGACY" {
+			if _, normErr := s.getRedisNanoUSD(ctx, key); normErr != nil {
+				return fmt.Errorf("failed to normalize legacy billing key: %w", normErr)
+			}
+			if _, retryErr := hydrateAndAddUsageScript.Run(ctx, s.redis, []string{key}, int64(0), int64(costNanoUSD), ttl).Result(); retryErr != nil {
+				return fmt.Errorf("failed to add usage after legacy migration: %w", retryErr)
+			}
+		}
+		return nil
+	}
+	if !errors.Is(err, redis.Nil) {
+		return fmt.Errorf("failed to add usage: %w", err)
+	}
 
-	_, err = script.Run(ctx, s.redis, []string{key}, int64(costNanoUSD), ttl).Result()
-	if err != nil {
+	// Cache miss in Redis: hydrate from persisted monthly summary before incrementing
+	// so the next Redis -> DB sync cannot overwrite prior monthly spend with a smaller value.
+	initial := models.NanoUSD(0)
+	if s.summary != nil {
+		persisted, loadErr := s.loadPersistedMonthlySpending(ctx, apiKeyID, year, month)
+		if loadErr != nil {
+			return fmt.Errorf("failed to hydrate persisted monthly spending: %w", loadErr)
+		}
+		initial = persisted
+	}
+
+	if _, err := hydrateAndAddUsageScript.Run(ctx, s.redis, []string{key}, int64(initial), int64(costNanoUSD), ttl).Result(); err != nil {
 		return fmt.Errorf("failed to add usage: %w", err)
 	}
 
@@ -158,7 +213,7 @@ func (s *RedisBillingService) GetMonthlySpending(ctx context.Context, apiKeyID s
 }
 
 func (s *RedisBillingService) getMonthlySpendingNanoUSD(ctx context.Context, apiKeyID string) (models.NanoUSD, error) {
-	now := time.Now()
+	now := time.Now().UTC()
 	year := now.Year()
 	month := int(now.Month())
 	key := s.monthlyKey(apiKeyID, year, month)
@@ -191,7 +246,7 @@ func (s *RedisBillingService) GetSpending(ctx context.Context, apiKeyID string, 
 
 // ResetMonthlySpending resets spending for current month (admin use)
 func (s *RedisBillingService) ResetMonthlySpending(ctx context.Context, apiKeyID string) error {
-	now := time.Now()
+	now := time.Now().UTC()
 	year := now.Year()
 	month := int(now.Month())
 	key := s.monthlyKey(apiKeyID, year, month)
@@ -339,10 +394,15 @@ func (s *RedisBillingService) syncKey(ctx context.Context, key string) error {
 		return nil
 	}
 
+	if exact, ok := s.summary.(interface {
+		UpsertCostNanoUSD(ctx context.Context, apiKeyID uuid.UUID, year, month int, totalCostNanoUSD models.NanoUSD) error
+	}); ok {
+		return exact.UpsertCostNanoUSD(ctx, apiKeyID, year, month, totalCostNanoUSD)
+	}
 	return s.summary.UpsertCost(ctx, apiKeyID, year, month, totalCostNanoUSD.Float64())
 }
 
-func (s *RedisBillingService) getPersistedMonthlySpending(ctx context.Context, apiKeyID string, year, month int) (models.NanoUSD, error) {
+func (s *RedisBillingService) loadPersistedMonthlySpending(ctx context.Context, apiKeyID string, year, month int) (models.NanoUSD, error) {
 	if s.summary == nil {
 		return 0, nil
 	}
@@ -363,7 +423,14 @@ func (s *RedisBillingService) getPersistedMonthlySpending(ctx context.Context, a
 		return 0, err
 	}
 
-	totalCostNanoUSD := summary.TotalCostNanoUSD
+	return summary.TotalCostNanoUSD, nil
+}
+
+func (s *RedisBillingService) getPersistedMonthlySpending(ctx context.Context, apiKeyID string, year, month int) (models.NanoUSD, error) {
+	totalCostNanoUSD, err := s.loadPersistedMonthlySpending(ctx, apiKeyID, year, month)
+	if err != nil {
+		return 0, err
+	}
 	if err := s.setMonthlySpending(ctx, apiKeyID, year, month, totalCostNanoUSD); err != nil {
 		billingLogger.Warn("failed to repopulate monthly spending cache", "api_key_id", apiKeyID, "year", year, "month", month, "error", err)
 	}

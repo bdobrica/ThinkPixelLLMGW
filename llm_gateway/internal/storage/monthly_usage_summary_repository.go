@@ -51,6 +51,11 @@ func (r *MonthlyUsageSummaryRepository) UpsertCost(ctx context.Context, apiKeyID
 	if err != nil {
 		return fmt.Errorf("invalid monthly cost: %w", err)
 	}
+	return r.UpsertCostNanoUSD(ctx, apiKeyID, year, month, totalCostNanoUSD)
+}
+
+// UpsertCostNanoUSD creates or updates the persisted monthly total cost using exact integer nano-USD.
+func (r *MonthlyUsageSummaryRepository) UpsertCostNanoUSD(ctx context.Context, apiKeyID uuid.UUID, year, month int, totalCostNanoUSD models.NanoUSD) error {
 	query := `
 		INSERT INTO monthly_usage_summary (
 			id, api_key_id, year, month, total_requests, total_input_tokens,
@@ -62,7 +67,7 @@ func (r *MonthlyUsageSummaryRepository) UpsertCost(ctx context.Context, apiKeyID
 			updated_at = NOW()
 	`
 
-	_, err = r.db.conn.ExecContext(ctx, query, uuid.New(), apiKeyID, year, month, totalCostNanoUSD)
+	_, err := r.db.conn.ExecContext(ctx, query, uuid.New(), apiKeyID, year, month, totalCostNanoUSD)
 	if err != nil {
 		return fmt.Errorf("failed to upsert monthly usage summary: %w", err)
 	}

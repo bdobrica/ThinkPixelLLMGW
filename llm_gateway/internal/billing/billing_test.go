@@ -369,3 +369,70 @@ func TestRedisBillingService_ResetMonthlySpending_ClearsPersistedSummary(t *test
 		t.Fatal("expected persisted summary delete to be recorded")
 	}
 }
+
+func TestRedisBillingService_AddUsageHydratesAfterRedisEviction(t *testing.T) {
+	mr, err := miniredis.Run()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mr.Close()
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer client.Close()
+
+	apiKeyID := uuid.New()
+	now := time.Now().UTC()
+	summaryStore := newMockMonthlySummaryStore()
+	summaryStore.summaries[summaryKey(apiKeyID, now.Year(), int(now.Month()))] = 40.00
+
+	service := &RedisBillingService{redis: client, summary: summaryStore}
+
+	// Simulate Redis restart/eviction: Redis has no key yet, Postgres has $40.00.
+	if err := service.AddUsage(context.Background(), apiKeyID.String(), 2.50); err != nil {
+		t.Fatalf("AddUsage failed: %v", err)
+	}
+
+	got, err := service.GetMonthlySpending(context.Background(), apiKeyID.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != 42.50 {
+		t.Fatalf("spending after hydration + AddUsage = %v, want 42.50", got)
+	}
+
+	// Sync back to DB must persist $42.50, not overwrite $40.00 with $2.50.
+	if err := service.syncToDatabase(context.Background()); err != nil {
+		t.Fatalf("syncToDatabase failed: %v", err)
+	}
+	if persisted := summaryStore.summaries[summaryKey(apiKeyID, now.Year(), int(now.Month()))]; persisted != 42.50 {
+		t.Fatalf("persisted summary = %v, want 42.50", persisted)
+	}
+}
+
+func TestRedisBillingService_AddUsageMigratesLegacyDecimalKey(t *testing.T) {
+	mr, err := miniredis.Run()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mr.Close()
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer client.Close()
+
+	apiKeyID := uuid.New()
+	now := time.Now().UTC()
+	service := &RedisBillingService{redis: client}
+	key := service.monthlyKey(apiKeyID.String(), now.Year(), int(now.Month()))
+	if err := client.Set(context.Background(), key, "1.25", 0).Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := service.AddUsage(context.Background(), apiKeyID.String(), 0.75); err != nil {
+		t.Fatalf("AddUsage on legacy key failed: %v", err)
+	}
+	got, err := service.GetMonthlySpending(context.Background(), apiKeyID.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != 2.0 {
+		t.Fatalf("spending after legacy migration = %v, want 2.0", got)
+	}
+}
