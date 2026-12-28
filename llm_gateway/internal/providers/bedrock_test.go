@@ -51,6 +51,7 @@ func TestBedrockChatTranslatesRequestResponseAndUsage(t *testing.T) {
 	}}
 	provider := &BedrockProvider{id: "bedrock", name: "Bedrock", region: "us-east-1", client: client, credentials: staticAWSCredentials{}}
 	payload := map[string]any{
+		"model": "fast-alias",
 		"messages": []any{
 			map[string]any{"role": "system", "content": "be concise"},
 			map[string]any{"role": "user", "content": []any{map[string]any{"type": "text", "text": "hello"}}},

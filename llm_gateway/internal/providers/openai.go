@@ -118,9 +118,10 @@ func (p *OpenAIProvider) Type() string {
 func (p *OpenAIProvider) Chat(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
 	start := time.Now()
 
-	// Build OpenAI request
-	openAIReq := req.Payload
-	if openAIReq["model"] == nil {
+	// Build OpenAI request without mutating the caller payload, and always
+	// forward the resolved provider model name (e.g. when called via an alias).
+	openAIReq := clonePayload(req.Payload)
+	if req.Model != "" {
 		openAIReq["model"] = req.Model
 	}
 

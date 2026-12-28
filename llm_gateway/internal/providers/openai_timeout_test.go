@@ -2,6 +2,7 @@ package providers
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -66,6 +67,41 @@ func TestOpenAIProviderCreateResponseStreaming(t *testing.T) {
 	}
 	if !strings.Contains(string(body), "event: response.created") {
 		t.Fatalf("unexpected stream body: %s", body)
+	}
+}
+
+func TestOpenAIProviderChatOverridesAliasModelWithoutMutatingPayload(t *testing.T) {
+	var sentModel string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatal(err)
+		}
+		sentModel, _ = body["model"].(string)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl-1","choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}}`))
+	}))
+	defer server.Close()
+
+	provider, err := NewOpenAIProvider(ProviderConfig{
+		ID:          "openai-alias",
+		Name:        "OpenAI",
+		Type:        "openai",
+		Credentials: map[string]string{"api_key": "test-key"},
+		Config:      map[string]any{"base_url": server.URL},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := map[string]any{"model": "fast-alias", "messages": []any{map[string]any{"role": "user", "content": "hi"}}}
+	if _, err := provider.Chat(context.Background(), ChatRequest{Model: "gpt-4o-mini", Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	if sentModel != "gpt-4o-mini" {
+		t.Fatalf("upstream model = %q, want gpt-4o-mini", sentModel)
+	}
+	if payload["model"] != "fast-alias" {
+		t.Fatalf("caller payload was mutated: %v", payload["model"])
 	}
 }
 

@@ -133,8 +133,10 @@ func (p *BedrockProvider) Chat(ctx context.Context, req ChatRequest) (*ChatRespo
 
 func bedrockConverseInput(req ChatRequest) (*bedrockruntime.ConverseInput, error) {
 	model := req.Model
-	if payloadModel, ok := req.Payload["model"].(string); ok && payloadModel != "" {
-		model = payloadModel
+	if model == "" {
+		if payloadModel, ok := req.Payload["model"].(string); ok && payloadModel != "" {
+			model = payloadModel
+		}
 	}
 	if model == "" {
 		return nil, fmt.Errorf("model is required for Bedrock provider")

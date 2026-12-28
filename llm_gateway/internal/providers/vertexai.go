@@ -111,7 +111,7 @@ func (p *VertexAIProvider) Type() string { return "vertexai" }
 func (p *VertexAIProvider) Chat(ctx context.Context, req ChatRequest) (*ChatResponse, error) {
 	start := time.Now()
 	payload := clonePayload(req.Payload)
-	if payload["model"] == nil {
+	if req.Model != "" {
 		payload["model"] = req.Model
 	}
 	isStream := req.Stream

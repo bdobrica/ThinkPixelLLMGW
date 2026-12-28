@@ -49,6 +49,18 @@ func TestVertexAIChatForwardsOpenAIContractAndUsage(t *testing.T) {
 	if _, mutated := payload["model"]; mutated {
 		t.Fatal("Chat mutated the caller payload")
 	}
+
+	// Alias in payload["model"] must be replaced with resolved req.Model upstream.
+	aliasPayload := map[string]any{"model": "fast-alias", "messages": []any{map[string]any{"role": "user", "content": "hi"}}}
+	if _, err := provider.Chat(context.Background(), ChatRequest{Model: "google/gemini-2.5-flash", Payload: aliasPayload}); err != nil {
+		t.Fatal(err)
+	}
+	if received["model"] != "google/gemini-2.5-flash" {
+		t.Fatalf("alias model was not rewritten: %#v", received)
+	}
+	if aliasPayload["model"] != "fast-alias" {
+		t.Fatal("Chat mutated alias payload")
+	}
 }
 
 func TestVertexAIChatStreamsAndMapsHTTPError(t *testing.T) {
