@@ -451,8 +451,10 @@ func (h *AdminModelsHandler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Trigger registry reload
-	if err := h.registry.Reload(r.Context()); err != nil {
-		// Log error but don't fail the request
+	if h.registry != nil {
+		if err := h.registry.Reload(r.Context()); err != nil {
+			// Log error but don't fail the request
+		}
 	}
 
 	response := &ModelResponse{
@@ -518,9 +520,10 @@ func (h *AdminModelsHandler) createModelWithPricing(ctx context.Context, model *
 			$39, $40, $41, $42, $43, $44, $45, $46, $47, $48, $49, $50, $51, $52, $53, $54, $55, $56,
 			$57, $58, $59, $60, $61, $62, $63, $64, $65, $66, $67, $68, $69, $70, $71
 		)
+		RETURNING created_at, updated_at
 	`
 
-	_, err = tx.ExecContext(ctx, query,
+	err = tx.QueryRowxContext(ctx, query,
 		model.ID, model.ModelName, model.ProviderID, model.Source, model.Version, model.IsDeprecated,
 		model.SupportedRegions, model.SupportedResolutions,
 		model.SupportsAssistantPrefill, model.SupportsAudioInput, model.SupportsAudioOutput,
@@ -546,12 +549,13 @@ func (h *AdminModelsHandler) createModelWithPricing(ctx context.Context, model *
 		model.Currency, model.PricingComponentSchemaVersion,
 		model.AverageLatencyMs, model.P95LatencyMs, model.AvailabilitySLO, model.SLATier, model.SupportsSLA,
 		model.MetadataSchemaVersion, model.Metadata,
-	)
+	).Scan(&model.CreatedAt, &model.UpdatedAt)
 	if err != nil {
 		return err
 	}
 
 	// Insert pricing components
+	createdComponents := make([]models.PricingComponent, 0, len(pricingComponents))
 	if len(pricingComponents) > 0 {
 		pricingQuery := `
 			INSERT INTO pricing_components (
@@ -574,10 +578,17 @@ func (h *AdminModelsHandler) createModelWithPricing(ctx context.Context, model *
 			if err != nil {
 				return err
 			}
+
+			createdComponents = append(createdComponents, buildPricingComponent(pcID, model.ID, pc, metadata))
 		}
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+
+	model.PricingComponents = createdComponents
+	return nil
 }
 
 // List handles GET /admin/models - List all models
@@ -895,14 +906,25 @@ func (h *AdminModelsHandler) Update(w http.ResponseWriter, r *http.Request) {
 	modelRepo.InvalidateCache(model.ModelName)
 
 	// Trigger registry reload
-	if err := h.registry.Reload(r.Context()); err != nil {
-		// Log error but don't fail the request
+	if h.registry != nil {
+		if err := h.registry.Reload(r.Context()); err != nil {
+			// Log error but don't fail the request
+		}
+	}
+
+	providerName := model.ProviderID
+	if providerUUID, err := uuid.Parse(model.ProviderID); err == nil {
+		providerRepo := storage.NewProviderRepository(h.db)
+		if provider, err := providerRepo.GetByID(r.Context(), providerUUID); err == nil {
+			providerName = provider.Name
+		}
 	}
 
 	response := &ModelResponse{
 		ID:                model.ID.String(),
 		ModelName:         model.ModelName,
 		ProviderID:        model.ProviderID,
+		ProviderName:      providerName,
 		Source:            model.Source,
 		Version:           model.Version,
 		IsDeprecated:      model.IsDeprecated,
@@ -934,15 +956,14 @@ func (h *AdminModelsHandler) updateModelOnly(ctx context.Context, model *models.
 			metadata = $11,
 			updated_at = NOW()
 		WHERE id = $1
+		RETURNING updated_at
 	`
 
-	_, err := h.db.Conn().ExecContext(ctx, query,
+	return h.db.Conn().QueryRowxContext(ctx, query,
 		model.ID, model.Version, model.DeprecationDate, model.IsDeprecated,
 		model.Currency, model.AverageLatencyMs, model.P95LatencyMs, model.AvailabilitySLO,
 		model.SLATier, model.SupportsSLA, model.Metadata,
-	)
-
-	return err
+	).Scan(&model.UpdatedAt)
 }
 
 // updateModelWithPricing updates model and replaces pricing components in a transaction
@@ -968,13 +989,15 @@ func (h *AdminModelsHandler) updateModelWithPricing(ctx context.Context, model *
 			metadata = $11,
 			updated_at = NOW()
 		WHERE id = $1
+		RETURNING updated_at
 	`
 
-	_, err = tx.ExecContext(ctx, query,
+	var updatedAt time.Time
+	err = tx.QueryRowxContext(ctx, query,
 		model.ID, model.Version, model.DeprecationDate, model.IsDeprecated,
 		model.Currency, model.AverageLatencyMs, model.P95LatencyMs, model.AvailabilitySLO,
 		model.SLATier, model.SupportsSLA, model.Metadata,
-	)
+	).Scan(&updatedAt)
 	if err != nil {
 		return err
 	}
@@ -986,6 +1009,7 @@ func (h *AdminModelsHandler) updateModelWithPricing(ctx context.Context, model *
 	}
 
 	// Insert new pricing components
+	updatedComponents := make([]models.PricingComponent, 0, len(pricingComponents))
 	if len(pricingComponents) > 0 {
 		pricingQuery := `
 			INSERT INTO pricing_components (
@@ -1008,10 +1032,43 @@ func (h *AdminModelsHandler) updateModelWithPricing(ctx context.Context, model *
 			if err != nil {
 				return err
 			}
+
+			updatedComponents = append(updatedComponents, buildPricingComponent(pcID, model.ID, pc, metadata))
 		}
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+
+	model.UpdatedAt = updatedAt
+	model.PricingComponents = updatedComponents
+	return nil
+}
+
+func buildPricingComponent(id, modelID uuid.UUID, pc PricingComponentCreate, metadata models.JSONB) models.PricingComponent {
+	component := models.PricingComponent{
+		ID:        id.String(),
+		ModelID:   modelID.String(),
+		Code:      pc.Code,
+		Direction: models.PricingDirection(pc.Direction),
+		Modality:  models.PricingModality(pc.Modality),
+		Unit:      models.PricingUnit(pc.Unit),
+		Price:     pc.Price,
+		Metadata:  metadata,
+	}
+	if pc.Tier != "" {
+		tier := pc.Tier
+		component.Tier = &tier
+	}
+	if pc.Scope != "" {
+		scope := pc.Scope
+		component.Scope = &scope
+	}
+	if priceNano, err := models.NanoUSDFromFloat64(pc.Price); err == nil {
+		component.PriceNanoUSD = priceNano
+	}
+	return component
 }
 
 // Delete handles DELETE /admin/models/:id - Delete model
@@ -1056,8 +1113,10 @@ func (h *AdminModelsHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	modelRepo.InvalidateCache(model.ModelName)
 
 	// Trigger registry reload
-	if err := h.registry.Reload(r.Context()); err != nil {
-		// Log error but don't fail the request
+	if h.registry != nil {
+		if err := h.registry.Reload(r.Context()); err != nil {
+			// Log error but don't fail the request
+		}
 	}
 
 	utils.RespondWithJSON(w, http.StatusOK, map[string]string{

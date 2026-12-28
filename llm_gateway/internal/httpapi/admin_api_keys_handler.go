@@ -238,6 +238,12 @@ func (h *AdminAPIKeysHandler) List(w http.ResponseWriter, r *http.Request) {
 
 	// Get API keys from database
 	apiKeyRepo := storage.NewAPIKeyRepository(h.db)
+	totalCount, err := apiKeyRepo.Count(r.Context())
+	if err != nil {
+		utils.RespondWithError(w, http.StatusInternalServerError, "Failed to count API keys")
+		return
+	}
+
 	keys, err := apiKeyRepo.List(r.Context(), pageSize, offset)
 	if err != nil {
 		utils.RespondWithError(w, http.StatusInternalServerError, "Failed to list API keys")
@@ -248,13 +254,6 @@ func (h *AdminAPIKeysHandler) List(w http.ResponseWriter, r *http.Request) {
 	responses := make([]APIKeyResponse, 0, len(keys))
 	for _, key := range keys {
 		responses = append(responses, h.toAPIKeyResponse(key))
-	}
-
-	// Get total count (simplified - in production, you'd have a separate count query)
-	totalCount := len(responses)
-	if len(responses) == pageSize {
-		// If we got a full page, there might be more
-		totalCount = page * pageSize // Approximate
 	}
 
 	// Return paginated response
@@ -385,14 +384,11 @@ func (h *AdminAPIKeysHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Update tags if provided
+	// Update tags if provided (replacing existing tags, including deleting removed keys)
 	if req.Tags != nil {
-		// Clear existing tags and set new ones
-		for key, value := range req.Tags {
-			if err := apiKeyRepo.SetTag(r.Context(), apiKey.ID, key, value); err != nil {
-				// Log error but don't fail the request
-				continue
-			}
+		if err := apiKeyRepo.ReplaceTags(r.Context(), apiKey.ID, req.Tags); err != nil {
+			utils.RespondWithError(w, http.StatusInternalServerError, "Failed to update API key tags")
+			return
 		}
 		apiKey.Tags = req.Tags
 	}

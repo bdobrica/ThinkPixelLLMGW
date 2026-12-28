@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 
 	"github.com/google/uuid"
 
@@ -253,6 +254,15 @@ func (r *APIKeyRepository) List(ctx context.Context, limit, offset int) ([]*mode
 	return keys, nil
 }
 
+// Count returns the total number of API keys in storage.
+func (r *APIKeyRepository) Count(ctx context.Context) (int, error) {
+	var total int
+	if err := r.db.conn.GetContext(ctx, &total, "SELECT COUNT(*) FROM api_keys"); err != nil {
+		return 0, fmt.Errorf("failed to count API keys: %w", err)
+	}
+	return total, nil
+}
+
 // SetTag sets a tag for an API key
 func (r *APIKeyRepository) SetTag(ctx context.Context, apiKeyID uuid.UUID, key, value string) error {
 	query := `
@@ -286,6 +296,48 @@ func (r *APIKeyRepository) DeleteTag(ctx context.Context, apiKeyID uuid.UUID, ke
 	}
 
 	// Invalidate cache
+	var keyHash string
+	if err := r.db.conn.GetContext(ctx, &keyHash, "SELECT key_hash FROM api_keys WHERE id = $1", apiKeyID); err == nil {
+		r.cache.Delete(keyHash)
+	}
+
+	return nil
+}
+
+// ReplaceTags atomically replaces all tags for an API key.
+func (r *APIKeyRepository) ReplaceTags(ctx context.Context, apiKeyID uuid.UUID, tags map[string]string) error {
+	tx, err := r.db.conn.BeginTxx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin tag replacement transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, "DELETE FROM api_key_tags WHERE api_key_id = $1", apiKeyID); err != nil {
+		return fmt.Errorf("failed to clear existing tags: %w", err)
+	}
+
+	if len(tags) > 0 {
+		keys := make([]string, 0, len(tags))
+		for key := range tags {
+			keys = append(keys, key)
+		}
+		slices.Sort(keys)
+
+		insertQuery := `
+			INSERT INTO api_key_tags (api_key_id, key, value)
+			VALUES ($1, $2, $3)
+		`
+		for _, key := range keys {
+			if _, err := tx.ExecContext(ctx, insertQuery, apiKeyID, key, tags[key]); err != nil {
+				return fmt.Errorf("failed to set tag %q: %w", key, err)
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit tag replacement: %w", err)
+	}
+
 	var keyHash string
 	if err := r.db.conn.GetContext(ctx, &keyHash, "SELECT key_hash FROM api_keys WHERE id = $1", apiKeyID); err == nil {
 		r.cache.Delete(keyHash)
