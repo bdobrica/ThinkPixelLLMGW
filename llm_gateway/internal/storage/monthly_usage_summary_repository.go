@@ -6,9 +6,20 @@ import (
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/jmoiron/sqlx"
 
 	"llm_gateway/internal/models"
 )
+
+// MonthlyUsageDelta holds incremental request and token counters to apply to
+// a monthly_usage_summary row.
+type MonthlyUsageDelta struct {
+	Requests        int
+	InputTokens     int
+	OutputTokens    int
+	CachedTokens    int
+	ReasoningTokens int
+}
 
 // MonthlyUsageSummaryRepository handles persisted monthly usage summary operations.
 type MonthlyUsageSummaryRepository struct {
@@ -70,6 +81,36 @@ func (r *MonthlyUsageSummaryRepository) UpsertCostNanoUSD(ctx context.Context, a
 	_, err := r.db.conn.ExecContext(ctx, query, uuid.New(), apiKeyID, year, month, totalCostNanoUSD)
 	if err != nil {
 		return fmt.Errorf("failed to upsert monthly usage summary: %w", err)
+	}
+
+	return nil
+}
+
+// IncrementUsageWithTx atomically increments request and token counters for an
+// API key and month inside an existing transaction without disturbing total_cost_nano_usd.
+func (r *MonthlyUsageSummaryRepository) IncrementUsageWithTx(ctx context.Context, tx *sqlx.Tx, apiKeyID uuid.UUID, year, month int, delta MonthlyUsageDelta) error {
+	query := `
+		INSERT INTO monthly_usage_summary (
+			id, api_key_id, year, month, total_requests, total_input_tokens,
+			total_output_tokens, total_cached_tokens, total_reasoning_tokens, total_cost_nano_usd
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0)
+		ON CONFLICT (api_key_id, year, month)
+		DO UPDATE SET
+			total_requests = monthly_usage_summary.total_requests + EXCLUDED.total_requests,
+			total_input_tokens = monthly_usage_summary.total_input_tokens + EXCLUDED.total_input_tokens,
+			total_output_tokens = monthly_usage_summary.total_output_tokens + EXCLUDED.total_output_tokens,
+			total_cached_tokens = monthly_usage_summary.total_cached_tokens + EXCLUDED.total_cached_tokens,
+			total_reasoning_tokens = monthly_usage_summary.total_reasoning_tokens + EXCLUDED.total_reasoning_tokens,
+			updated_at = NOW()
+	`
+
+	_, err := tx.ExecContext(
+		ctx, query,
+		uuid.New(), apiKeyID, year, month,
+		delta.Requests, delta.InputTokens, delta.OutputTokens, delta.CachedTokens, delta.ReasoningTokens,
+	)
+	if err != nil {
+		return fmt.Errorf("failed to increment monthly usage summary: %w", err)
 	}
 
 	return nil

@@ -181,7 +181,7 @@ func (d *Dependencies) handleResponses(w http.ResponseWriter, r *http.Request) {
 		Transport:     nativeResponsesTransport{provider: nativeProvider},
 	}
 	if request.Stream {
-		d.handleResponsesStream(w, r, start, requestID, apiKey.ID, apiKey.Name, apiKey.Tags, provider.Type(), providerModel, *request, details, options)
+		d.handleResponsesStream(w, r, start, requestID, apiKey.ID, apiKey.Name, apiKey.Tags, provider, providerModel, *request, details, options)
 		return
 	}
 	result, status, err := d.Responses.CreateNative(r.Context(), *request, options)
@@ -208,7 +208,8 @@ func (d *Dependencies) handleResponses(w http.ResponseWriter, r *http.Request) {
 		if d.UsageWorker != nil {
 			apiKeyID, requestUUID, parseErr := parseUsageRecordIDs(apiKey.ID, requestID)
 			if parseErr == nil {
-				d.enqueueUsageRecord(requestID, &models.UsageRecord{ID: uuid.New(), APIKeyID: apiKeyID, RequestID: requestUUID,
+				modelID, providerID := usageRecordEntityIDs(provider, details)
+				d.enqueueUsageRecord(requestID, &models.UsageRecord{ID: uuid.New(), APIKeyID: apiKeyID, ModelID: modelID, ProviderID: providerID, RequestID: requestUUID,
 					ModelName: request.Model, Endpoint: "/v1/responses", InputTokens: usage.InputTokens, OutputTokens: usage.OutputTokens,
 					CachedTokens: usage.InputTokensDetails.CachedTokens, ReasoningTokens: usage.OutputTokensDetails.ReasoningTokens,
 					ResponseTimeMS: int(time.Since(start).Milliseconds()), StatusCode: status})
@@ -232,12 +233,13 @@ func (d *Dependencies) handleResponsesStream(
 	apiKeyID string,
 	apiKeyName string,
 	apiKeyTags map[string]string,
-	providerType string,
+	provider providers.Provider,
 	providerModel string,
 	request responses.CreateRequest,
 	details *storage.ModelWithDetails,
 	options responses.CreateOptions,
 ) {
+	providerType := provider.Type()
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeResponsesError(w, http.StatusInternalServerError, nil, "server_error", "streaming not supported")
@@ -322,9 +324,12 @@ func (d *Dependencies) handleResponsesStream(
 	if d.UsageWorker != nil {
 		apiKeyUUID, requestUUID, parseErr := parseUsageRecordIDs(apiKeyID, requestID)
 		if parseErr == nil {
+			modelID, providerID := usageRecordEntityIDs(provider, details)
 			d.enqueueUsageRecord(requestID, &models.UsageRecord{
 				ID:              uuid.New(),
 				APIKeyID:        apiKeyUUID,
+				ModelID:         modelID,
+				ProviderID:      providerID,
 				RequestID:       requestUUID,
 				ModelName:       request.Model,
 				Endpoint:        "/v1/responses",

@@ -7,10 +7,13 @@ import (
 	"testing"
 	"time"
 
+	sqlmock "github.com/DATA-DOG/go-sqlmock"
 	"github.com/google/uuid"
+	"github.com/jmoiron/sqlx"
 
 	"llm_gateway/internal/models"
 	"llm_gateway/internal/queue"
+	"llm_gateway/internal/utils"
 )
 
 // mockUsageRepository simulates database operations for testing
@@ -459,5 +462,139 @@ func TestUsageQueueWorker_StatusCodes(t *testing.T) {
 		if record.StatusCode == 0 {
 			t.Error("StatusCode should not be 0")
 		}
+	}
+}
+
+func TestUsageQueueWorker_InsertBatchUpdatesMonthlySummaryCounters(t *testing.T) {
+	sqlDB, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("failed to create sqlmock: %v", err)
+	}
+	defer sqlDB.Close()
+
+	db := NewDBWithSQLX(sqlx.NewDb(sqlDB, "sqlmock"))
+	worker := NewUsageQueueWorker(nil, nil, db, nil)
+
+	keyID := uuid.New()
+	modelID := uuid.New()
+	providerID := uuid.New()
+	createdAt := time.Date(2026, 8, 15, 10, 0, 0, 0, time.UTC)
+
+	records := []*models.UsageRecord{
+		{
+			ID:              uuid.New(),
+			APIKeyID:        keyID,
+			ModelID:         modelID,
+			ProviderID:      providerID,
+			RequestID:       uuid.New(),
+			ModelName:       "gpt-4o",
+			Endpoint:        "/v1/chat/completions",
+			InputTokens:     100,
+			OutputTokens:    40,
+			CachedTokens:    20,
+			ReasoningTokens: 5,
+			ResponseTimeMS:  120,
+			StatusCode:      200,
+		},
+		{
+			ID:              uuid.New(),
+			APIKeyID:        keyID,
+			ModelID:         modelID,
+			ProviderID:      providerID,
+			RequestID:       uuid.New(),
+			ModelName:       "gpt-4o",
+			Endpoint:        "/v1/responses",
+			InputTokens:     250,
+			OutputTokens:    80,
+			CachedTokens:    50,
+			ReasoningTokens: 15,
+			ResponseTimeMS:  200,
+			StatusCode:      200,
+		},
+	}
+
+	mock.ExpectBegin()
+	for _, rec := range records {
+		mock.ExpectQuery("INSERT INTO usage_records").WithArgs(
+			rec.ID, rec.APIKeyID, rec.ModelID, rec.ProviderID,
+			rec.RequestID, rec.ModelName, rec.Endpoint,
+			rec.InputTokens, rec.OutputTokens, rec.CachedTokens, rec.ReasoningTokens,
+			rec.ResponseTimeMS, rec.StatusCode, rec.ErrorMessage,
+		).WillReturnRows(sqlmock.NewRows([]string{"created_at"}).AddRow(createdAt))
+	}
+	mock.ExpectExec("INSERT INTO monthly_usage_summary").WithArgs(
+		sqlmock.AnyArg(),
+		keyID,
+		2026,
+		8,
+		2,   // total_requests
+		350, // total_input_tokens
+		120, // total_output_tokens
+		70,  // total_cached_tokens
+		20,  // total_reasoning_tokens
+	).WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectCommit()
+
+	if err := worker.insertBatch(context.Background(), records, utils.NewLogger("test")); err != nil {
+		t.Fatalf("insertBatch failed: %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet SQL expectations: %v", err)
+	}
+}
+
+func TestUsageQueueWorker_ProcessItemUpdatesMonthlySummaryCounters(t *testing.T) {
+	sqlDB, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("failed to create sqlmock: %v", err)
+	}
+	defer sqlDB.Close()
+
+	db := NewDBWithSQLX(sqlx.NewDb(sqlDB, "sqlmock"))
+	cfg := queue.DefaultConfig("test-usage")
+	cfg.MaxRetries = 0
+	worker := NewUsageQueueWorker(nil, nil, db, cfg)
+
+	keyID := uuid.New()
+	createdAt := time.Date(2026, 9, 2, 8, 30, 0, 0, time.UTC)
+	rec := &models.UsageRecord{
+		ID:              uuid.New(),
+		APIKeyID:        keyID,
+		RequestID:       uuid.New(),
+		ModelName:       "gpt-4o-mini",
+		Endpoint:        "/v1/chat/completions",
+		InputTokens:     42,
+		OutputTokens:    18,
+		CachedTokens:    10,
+		ReasoningTokens: 0,
+		ResponseTimeMS:  95,
+		StatusCode:      200,
+	}
+
+	mock.ExpectBegin()
+	mock.ExpectQuery("INSERT INTO usage_records").WithArgs(
+		rec.ID, rec.APIKeyID, nil, nil,
+		rec.RequestID, rec.ModelName, rec.Endpoint,
+		rec.InputTokens, rec.OutputTokens, rec.CachedTokens, rec.ReasoningTokens,
+		rec.ResponseTimeMS, rec.StatusCode, rec.ErrorMessage,
+	).WillReturnRows(sqlmock.NewRows([]string{"created_at"}).AddRow(createdAt))
+	mock.ExpectExec("INSERT INTO monthly_usage_summary").WithArgs(
+		sqlmock.AnyArg(),
+		keyID,
+		2026,
+		9,
+		1,
+		42,
+		18,
+		10,
+		0,
+	).WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectCommit()
+
+	if err := worker.processItem(context.Background(), rec, utils.NewLogger("test")); err != nil {
+		t.Fatalf("processItem failed: %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet SQL expectations: %v", err)
 	}
 }

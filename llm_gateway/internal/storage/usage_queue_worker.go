@@ -1,12 +1,16 @@
 package storage
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/google/uuid"
 
 	"llm_gateway/internal/models"
 	"llm_gateway/internal/queue"
@@ -135,9 +139,11 @@ func (w *UsageQueueWorker) processBatch(ctx context.Context, logger *utils.Logge
 	}
 }
 
-// insertBatch inserts multiple usage records in a single transaction
+// insertBatch inserts multiple usage records and increments their monthly
+// summary counters in a single atomic transaction.
 func (w *UsageQueueWorker) insertBatch(ctx context.Context, records []*models.UsageRecord, logger *utils.Logger) error {
 	repo := NewUsageRepository(w.db)
+	summaryRepo := NewMonthlyUsageSummaryRepository(w.db)
 
 	// Start transaction
 	tx, err := w.db.conn.BeginTxx(ctx, nil)
@@ -146,10 +152,55 @@ func (w *UsageQueueWorker) insertBatch(ctx context.Context, records []*models.Us
 	}
 	defer tx.Rollback()
 
+	type summaryBucketKey struct {
+		apiKeyID uuid.UUID
+		year     int
+		month    int
+	}
+	deltas := make(map[summaryBucketKey]MonthlyUsageDelta, len(records))
+
 	// Insert each record in the transaction
 	for _, record := range records {
 		if err := repo.CreateWithTx(ctx, tx, record); err != nil {
 			return fmt.Errorf("failed to insert record: %w", err)
+		}
+
+		ts := record.CreatedAt.UTC()
+		if ts.IsZero() {
+			ts = time.Now().UTC()
+		}
+		key := summaryBucketKey{
+			apiKeyID: record.APIKeyID,
+			year:     ts.Year(),
+			month:    int(ts.Month()),
+		}
+		delta := deltas[key]
+		delta.Requests++
+		delta.InputTokens += record.InputTokens
+		delta.OutputTokens += record.OutputTokens
+		delta.CachedTokens += record.CachedTokens
+		delta.ReasoningTokens += record.ReasoningTokens
+		deltas[key] = delta
+	}
+
+	// Apply monthly summary updates in deterministic order to avoid deadlocks.
+	bucketKeys := make([]summaryBucketKey, 0, len(deltas))
+	for key := range deltas {
+		bucketKeys = append(bucketKeys, key)
+	}
+	slices.SortFunc(bucketKeys, func(a, b summaryBucketKey) int {
+		if c := cmp.Compare(a.apiKeyID.String(), b.apiKeyID.String()); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.year, b.year); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.month, b.month)
+	})
+
+	for _, key := range bucketKeys {
+		if err := summaryRepo.IncrementUsageWithTx(ctx, tx, key.apiKeyID, key.year, key.month, deltas[key]); err != nil {
+			return fmt.Errorf("failed to update monthly summary: %w", err)
 		}
 	}
 
@@ -164,8 +215,6 @@ func (w *UsageQueueWorker) insertBatch(ctx context.Context, records []*models.Us
 
 // processItem processes a single usage record with retries
 func (w *UsageQueueWorker) processItem(ctx context.Context, record *models.UsageRecord, logger *utils.Logger) error {
-	repo := NewUsageRepository(w.db)
-
 	// Try to process with retries
 	var lastErr error
 	for attempt := 0; attempt <= w.config.MaxRetries; attempt++ {
@@ -176,8 +225,8 @@ func (w *UsageQueueWorker) processItem(ctx context.Context, record *models.Usage
 			time.Sleep(backoff)
 		}
 
-		// Insert the record
-		if err := repo.Create(ctx, record); err != nil {
+		// Insert the record and update monthly counters atomically
+		if err := w.insertBatch(ctx, []*models.UsageRecord{record}, logger); err != nil {
 			lastErr = err
 			logger.Error("Failed to insert usage record", "attempt", attempt, "error", err)
 			continue

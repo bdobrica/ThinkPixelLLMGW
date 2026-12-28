@@ -1,11 +1,22 @@
 package httpapi
 
 import (
+	"bytes"
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/google/uuid"
 
+	"llm_gateway/internal/auth"
+	"llm_gateway/internal/billing"
+	"llm_gateway/internal/metrics"
+	"llm_gateway/internal/middleware"
 	"llm_gateway/internal/models"
+	"llm_gateway/internal/providers"
+	"llm_gateway/internal/storage"
 )
 
 func TestEnsureStreamUsageInPayload(t *testing.T) {
@@ -143,5 +154,92 @@ func TestBillableUsageRecord_AvoidsDoubleCountingOpenAIAndPreservesBedrock(t *te
 	bedrockRec := billableUsageRecord("bedrock", 1000, 200, 800, 0)
 	if got := model.CalculateCostNanoUSD(bedrockRec); got != models.MustNanoUSD(0.0044) {
 		t.Fatalf("Bedrock cost = %d nano-USD, want %d", got, models.MustNanoUSD(0.0044))
+	}
+}
+
+type vertexStreamCaptureProvider struct {
+	id              string
+	capturedPayload map[string]any
+}
+
+func (p *vertexStreamCaptureProvider) ID() string   { return p.id }
+func (p *vertexStreamCaptureProvider) Name() string { return "Vertex" }
+func (p *vertexStreamCaptureProvider) Type() string { return "vertexai" }
+func (p *vertexStreamCaptureProvider) Chat(ctx context.Context, req providers.ChatRequest) (*providers.ChatResponse, error) {
+	p.capturedPayload = req.Payload
+	return &providers.ChatResponse{
+		StatusCode: http.StatusOK,
+		Stream: io.NopCloser(bytes.NewBufferString(
+			"data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n",
+		)),
+	}, nil
+}
+func (p *vertexStreamCaptureProvider) ValidateCredentials(ctx context.Context) error { return nil }
+func (p *vertexStreamCaptureProvider) Close() error                                  { return nil }
+
+type staticResolveRegistry struct {
+	provider providers.Provider
+	model    string
+	details  *storage.ModelWithDetails
+}
+
+func (r *staticResolveRegistry) ResolveModel(ctx context.Context, modelNameOrAlias string) (providers.Provider, string, error) {
+	return r.provider, r.model, nil
+}
+func (r *staticResolveRegistry) ResolveModelWithDetails(ctx context.Context, modelNameOrAlias string) (providers.Provider, string, interface{}, error) {
+	return r.provider, r.model, r.details, nil
+}
+func (r *staticResolveRegistry) GetProvider(ctx context.Context, providerID string) (providers.Provider, error) {
+	return r.provider, nil
+}
+func (r *staticResolveRegistry) ListProviders(ctx context.Context) ([]providers.Provider, error) {
+	return []providers.Provider{r.provider}, nil
+}
+func (r *staticResolveRegistry) Reload(ctx context.Context) error { return nil }
+func (r *staticResolveRegistry) Close() error                     { return nil }
+
+func TestHandleChat_VertexStreamRequestsUsageAndPopulatesUsageRecordEntityIDs(t *testing.T) {
+	providerID := uuid.New()
+	modelID := uuid.New()
+	apiKeyID := uuid.New()
+
+	provider := &vertexStreamCaptureProvider{id: providerID.String()}
+	usageSink := &capturingUsageEnqueuer{}
+	deps := &Dependencies{
+		Providers: &staticResolveRegistry{
+			provider: provider,
+			model:    "google/gemini-2.5-flash",
+			details:  &storage.ModelWithDetails{Model: &models.Model{ID: modelID, ModelName: "google/gemini-2.5-flash"}},
+		},
+		RateLimit:   allowAllLimiter{},
+		Billing:     billing.NewNoopService(),
+		UsageWorker: usageSink,
+		Metrics:     metrics.NewNoopMetrics(),
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"gemini-fast","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	req = req.WithContext(context.WithValue(req.Context(), middleware.APIKeyRecordKey, &auth.APIKeyRecord{
+		ID:            apiKeyID.String(),
+		Name:          "Test Key",
+		AllowedModels: []string{"google/gemini-2.5-flash"},
+	}))
+	rec := httptest.NewRecorder()
+	deps.handleChat(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK, got %d: %s", rec.Code, rec.Body.String())
+	}
+	streamOpts, ok := provider.capturedPayload["stream_options"].(map[string]any)
+	if !ok || streamOpts["include_usage"] != true {
+		t.Fatalf("expected stream_options.include_usage=true for vertexai, got %#v", provider.capturedPayload["stream_options"])
+	}
+	if len(usageSink.records) != 1 {
+		t.Fatalf("expected 1 usage record, got %d", len(usageSink.records))
+	}
+	if usageSink.records[0].ModelID != modelID {
+		t.Fatalf("UsageRecord.ModelID = %s, want %s", usageSink.records[0].ModelID, modelID)
+	}
+	if usageSink.records[0].ProviderID != providerID {
+		t.Fatalf("UsageRecord.ProviderID = %s, want %s", usageSink.records[0].ProviderID, providerID)
 	}
 }

@@ -141,7 +141,7 @@ func (d *Dependencies) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 7. Call provider
-	if isStreaming && provider.Type() == "openai" {
+	if isStreaming && (provider.Type() == "openai" || provider.Type() == "vertexai") {
 		ensureStreamUsageInPayload(payload)
 	}
 
@@ -251,9 +251,12 @@ func (d *Dependencies) handleNonStreamingResponse(
 		if err != nil {
 			proxyLogger.Warn("skipping usage record enqueue due to invalid IDs", "error", err, "api_key_id", apiKeyRecord.ID, "request_id", reqID)
 		} else {
+			modelID, providerID := usageRecordEntityIDs(provider, modelDetails)
 			usageRecord := &models.UsageRecord{
 				ID:              uuid.New(),
 				APIKeyID:        apiKeyUUID,
+				ModelID:         modelID,
+				ProviderID:      providerID,
 				RequestID:       requestUUID,
 				ModelName:       modelName,
 				Endpoint:        "/v1/chat/completions",
@@ -458,9 +461,12 @@ func (d *Dependencies) handleStreamingResponse(
 		if err != nil {
 			proxyLogger.Warn("skipping streaming usage record enqueue due to invalid IDs", "error", err, "api_key_id", apiKeyRecord.ID, "request_id", reqID)
 		} else {
+			modelID, providerID := usageRecordEntityIDs(provider, modelDetails)
 			usageRecord := &models.UsageRecord{
 				ID:              uuid.New(),
 				APIKeyID:        apiKeyUUID,
+				ModelID:         modelID,
+				ProviderID:      providerID,
 				RequestID:       requestUUID,
 				ModelName:       modelName,
 				Endpoint:        "/v1/chat/completions",
@@ -586,6 +592,19 @@ func parseUsageRecordIDs(apiKeyID, requestID string) (uuid.UUID, uuid.UUID, erro
 	}
 
 	return apiKeyUUID, requestUUID, nil
+}
+
+func usageRecordEntityIDs(provider providers.Provider, modelDetails interface{}) (uuid.UUID, uuid.UUID) {
+	var modelID, providerID uuid.UUID
+	if details, ok := modelDetails.(*storage.ModelWithDetails); ok && details != nil && details.Model != nil {
+		modelID = details.Model.ID
+	}
+	if provider != nil {
+		if parsed, err := uuid.Parse(provider.ID()); err == nil {
+			providerID = parsed
+		}
+	}
+	return modelID, providerID
 }
 
 func (d *Dependencies) enqueueLogRecord(logRec *logging.LogRecord) {
