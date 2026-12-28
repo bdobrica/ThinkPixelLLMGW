@@ -160,6 +160,10 @@ func (r *APIKeyRepository) Update(ctx context.Context, key *models.APIKey) error
 		return fmt.Errorf("failed to get existing API key hash: %w", err)
 	}
 
+	if err := key.NormalizeCurrency(); err != nil {
+		return fmt.Errorf("invalid API key budget: %w", err)
+	}
+
 	query := `
 		UPDATE api_keys
 		SET name = $2, key_hash = $3, allowed_models = $4, rate_limit_per_minute = $5,

@@ -105,6 +105,20 @@ func hashAPIKey(key string) string {
 	return hex.EncodeToString(hash[:])
 }
 
+func applyMonthlyBudgetUSD(apiKey *models.APIKey, budgetUSD *float64) error {
+	if budgetUSD == nil {
+		return nil
+	}
+	nano, err := models.NanoUSDFromFloat64(*budgetUSD)
+	if err != nil {
+		return err
+	}
+	normalized := nano.Float64()
+	apiKey.MonthlyBudgetNanoUSD = &nano
+	apiKey.MonthlyBudgetUSD = &normalized
+	return nil
+}
+
 // Create handles POST /admin/keys - Create new API key
 func (h *AdminAPIKeysHandler) Create(w http.ResponseWriter, r *http.Request) {
 	var req CreateAPIKeyRequest
@@ -161,9 +175,12 @@ func (h *AdminAPIKeysHandler) Create(w http.ResponseWriter, r *http.Request) {
 		KeyHash:            keyHash,
 		AllowedModels:      pq.StringArray(req.AllowedModels),
 		RateLimitPerMinute: req.RateLimitPerMinute,
-		MonthlyBudgetUSD:   req.MonthlyBudgetUSD,
 		Enabled:            enabled,
 		ExpiresAt:          expiresAt,
+	}
+	if err := applyMonthlyBudgetUSD(apiKey, req.MonthlyBudgetUSD); err != nil {
+		utils.RespondWithError(w, http.StatusBadRequest, "Invalid monthly_budget_usd value")
+		return
 	}
 
 	// Create in database
@@ -338,7 +355,10 @@ func (h *AdminAPIKeysHandler) Update(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.MonthlyBudgetUSD != nil {
-		apiKey.MonthlyBudgetUSD = req.MonthlyBudgetUSD
+		if err := applyMonthlyBudgetUSD(apiKey, req.MonthlyBudgetUSD); err != nil {
+			utils.RespondWithError(w, http.StatusBadRequest, "Invalid monthly_budget_usd value")
+			return
+		}
 	}
 
 	if req.Enabled != nil {
