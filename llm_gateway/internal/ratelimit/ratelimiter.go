@@ -2,11 +2,24 @@ package ratelimit
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 )
+
+var defaultInstanceID = newInstanceID()
+
+func newInstanceID() string {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return fmt.Sprintf("%x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(raw[:])
+}
 
 var slidingWindowAllowNScript = redis.NewScript(`
 local key = KEYS[1]
@@ -75,12 +88,34 @@ func (l *NoopLimiter) Allow(ctx context.Context, key string) bool {
 
 // RateLimiter implements distributed rate limiting using Redis
 type RateLimiter struct {
-	client *redis.Client
+	client     *redis.Client
+	instanceID string
+	seq        atomic.Uint64
+	nowFn      func() time.Time
 }
 
 // NewRateLimiter creates a new rate limiter
 func NewRateLimiter(client *redis.Client) *RateLimiter {
-	return &RateLimiter{client: client}
+	return &RateLimiter{
+		client:     client,
+		instanceID: newInstanceID(),
+		nowFn:      time.Now,
+	}
+}
+
+func (rl *RateLimiter) now() time.Time {
+	if rl.nowFn != nil {
+		return rl.nowFn()
+	}
+	return time.Now()
+}
+
+func (rl *RateLimiter) uniqueMember(now time.Time, apiKeyID string) string {
+	instanceID := rl.instanceID
+	if instanceID == "" {
+		instanceID = defaultInstanceID
+	}
+	return fmt.Sprintf("%d:%s:%s:%d", now.UnixNano(), apiKeyID, instanceID, rl.seq.Add(1))
 }
 
 // Allow checks if a request should be allowed for the given key
@@ -109,10 +144,10 @@ func (rl *RateLimiter) AllowN(ctx context.Context, apiKeyID string, limit int, c
 	}
 
 	key := fmt.Sprintf("ratelimit:%s", apiKeyID)
-	now := time.Now()
+	now := rl.now()
 	windowStart := now.Add(-1 * time.Minute).UnixMilli()
 	nowMs := now.UnixMilli()
-	nonce := fmt.Sprintf("%d:%s", now.UnixNano(), apiKeyID)
+	nonce := rl.uniqueMember(now, apiKeyID)
 
 	result, err := slidingWindowAllowNScript.Run(
 		ctx,
@@ -143,7 +178,7 @@ func (rl *RateLimiter) AllowN(ctx context.Context, apiKeyID string, limit int, c
 // GetCurrentUsage returns the current request count in the window
 func (rl *RateLimiter) GetCurrentUsage(ctx context.Context, apiKeyID string) (int64, error) {
 	key := fmt.Sprintf("ratelimit:%s", apiKeyID)
-	now := time.Now()
+	now := rl.now()
 	windowStart := now.Add(-1 * time.Minute)
 
 	// Remove old entries
@@ -168,9 +203,9 @@ func (rl *RateLimiter) AllowWithDetails(ctx context.Context, apiKeyID string, li
 	}
 
 	key := fmt.Sprintf("ratelimit:%s", apiKeyID)
-	now := time.Now()
+	now := rl.now()
 	windowStart := now.Add(-1 * time.Minute).UnixMilli()
-	member := fmt.Sprintf("%d:%s", now.UnixNano(), apiKeyID)
+	member := rl.uniqueMember(now, apiKeyID)
 
 	result, err := slidingWindowAllowOneScript.Run(
 		ctx,

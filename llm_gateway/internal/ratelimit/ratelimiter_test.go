@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
@@ -240,4 +241,54 @@ func TestRateLimiter_AllowWithDetails_ConcurrentDoesNotExceedLimit(t *testing.T)
 	}
 
 	assert.Equal(t, int32(limit), atomic.LoadInt32(&allowedCount))
+}
+
+func TestRateLimiter_SameNanosecondRequestsDoNotCollide(t *testing.T) {
+	client, mr := setupTestRedis(t)
+	defer mr.Close()
+	defer client.Close()
+
+	fixedNow := time.Date(2026, 12, 28, 12, 0, 0, 123456789, time.UTC)
+	limiter := NewRateLimiter(client)
+	limiter.nowFn = func() time.Time { return fixedNow }
+	ctx := context.Background()
+
+	t.Run("AllowWithDetails", func(t *testing.T) {
+		apiKeyID := "same-ns-details"
+		limit := 3
+		for i := 0; i < limit; i++ {
+			allowed, remaining, _, err := limiter.AllowWithDetails(ctx, apiKeyID, limit)
+			require.NoError(t, err)
+			assert.True(t, allowed, "request %d should be allowed", i+1)
+			assert.Equal(t, limit-i-1, remaining)
+		}
+		allowed, remaining, _, err := limiter.AllowWithDetails(ctx, apiKeyID, limit)
+		require.NoError(t, err)
+		assert.False(t, allowed, "request over limit at same nanosecond must be rejected")
+		assert.Equal(t, 0, remaining)
+
+		usage, err := limiter.GetCurrentUsage(ctx, apiKeyID)
+		require.NoError(t, err)
+		assert.Equal(t, int64(limit), usage)
+	})
+
+	t.Run("AllowN", func(t *testing.T) {
+		apiKeyID := "same-ns-allow-n"
+		limit := 4
+		allowed, err := limiter.AllowN(ctx, apiKeyID, limit, 2)
+		require.NoError(t, err)
+		assert.True(t, allowed)
+
+		allowed, err = limiter.AllowN(ctx, apiKeyID, limit, 2)
+		require.NoError(t, err)
+		assert.True(t, allowed)
+
+		allowed, err = limiter.AllowN(ctx, apiKeyID, limit, 1)
+		require.NoError(t, err)
+		assert.False(t, allowed, "5th unit at same nanosecond must be rejected")
+
+		usage, err := limiter.GetCurrentUsage(ctx, apiKeyID)
+		require.NoError(t, err)
+		assert.Equal(t, int64(limit), usage)
+	})
 }
