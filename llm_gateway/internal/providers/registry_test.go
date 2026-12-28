@@ -94,3 +94,28 @@ func TestManagedProvider_CloseIsIdempotent(t *testing.T) {
 		t.Fatal("provider should have been closed")
 	}
 }
+
+func TestAsResponsesProvider_UnwrapsManagedProvider(t *testing.T) {
+	openAI, err := NewOpenAIProvider(ProviderConfig{
+		ID:          "openai-1",
+		Name:        "OpenAI",
+		Type:        "openai",
+		Credentials: map[string]string{"api_key": "test-key"},
+	})
+	if err != nil {
+		t.Fatalf("failed to create OpenAI provider: %v", err)
+	}
+	managedOpenAI := newManagedProvider(openAI)
+	native, ok := AsResponsesProvider(managedOpenAI)
+	if !ok || native == nil {
+		t.Fatal("expected AsResponsesProvider to unwrap managedProvider around OpenAIProvider")
+	}
+
+	managedOther := newManagedProvider(newTestProvider("non-native"))
+	if _, ok := AsResponsesProvider(managedOther); ok {
+		t.Fatal("expected AsResponsesProvider to return false for non-Responses provider")
+	}
+	if _, ok := AsResponsesProvider(nil); ok {
+		t.Fatal("expected AsResponsesProvider(nil) to return false")
+	}
+}

@@ -4,17 +4,41 @@
   "release_stage": "experimental",
   "operations": {
     "create": true,
-    "stream": false,
+    "stream": true,
     "retrieve": true,
     "delete": true,
     "cancel": false,
     "background": false
   },
   "providers": {
-    "openai": "native_non_streaming",
+    "openai": "native_streaming",
     "vertexai": "disabled",
     "bedrock": "disabled"
   },
   "output_item_types": ["reasoning", "message", "function_call"],
-  "advertised_stream_events": []
+  "advertised_stream_events": [
+    "response.created",
+    "response.queued",
+    "response.in_progress",
+    "response.completed",
+    "response.incomplete",
+    "response.failed",
+    "response.cancelled",
+    "response.output_item.added",
+    "response.output_item.done",
+    "response.content_part.added",
+    "response.content_part.done",
+    "response.output_text.delta",
+    "response.output_text.done",
+    "response.output_text.annotation.added",
+    "response.refusal.delta",
+    "response.refusal.done",
+    "response.function_call_arguments.delta",
+    "response.function_call_arguments.done",
+    "response.reasoning_summary_part.added",
+    "response.reasoning_summary_part.done",
+    "response.reasoning_summary_text.delta",
+    "response.reasoning_summary_text.done",
+    "error"
+  ]
 }

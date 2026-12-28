@@ -24,9 +24,10 @@ type SSEWriter struct {
 }
 
 type streamItemState struct {
-	index int
-	done  bool
-	parts map[int]bool
+	index        int
+	done         bool
+	parts        map[int]bool
+	summaryParts map[int]bool
 }
 
 func NewSSEWriter(writer io.Writer) *SSEWriter {
@@ -43,6 +44,27 @@ func SetSSEHeaders(header http.Header) {
 	header.Set("Content-Type", "text/event-stream; charset=utf-8")
 	header.Set("Cache-Control", "no-cache")
 	header.Set("X-Accel-Buffering", "no")
+}
+
+// Terminal reports whether a terminal response or error event has already been written.
+func (s *SSEWriter) Terminal() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.terminal
+}
+
+// Validate checks whether event is valid in the current stream state without
+// mutating state or writing any bytes.
+func (s *SSEWriter) Validate(event StreamEvent) error {
+	if event == nil {
+		return errors.New("nil Responses stream event")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.writer == nil {
+		return errors.New("nil Responses SSE writer")
+	}
+	return s.validate(event)
 }
 
 func (s *SSEWriter) WriteEvent(event StreamEvent) error {
@@ -68,7 +90,7 @@ func (s *SSEWriter) WriteEvent(event StreamEvent) error {
 	frame.Write(payload)
 	frame.WriteString("\n\n")
 	if _, err := s.writer.Write(frame.Bytes()); err != nil {
-		return fmt.Errorf("write %s event: %w", event.EventType(), err)
+		return &sseWriteError{err: fmt.Errorf("write %s event: %w", event.EventType(), err)}
 	}
 	s.commit(event)
 	s.next++
@@ -83,7 +105,7 @@ func (s *SSEWriter) validate(event StreamEvent) error {
 	if s.terminal {
 		return fmt.Errorf("cannot emit %s after terminal Responses event", typeName)
 	}
-	if !s.created && typeName != EventResponseCreated {
+	if !s.created && typeName != EventResponseCreated && typeName != EventError {
 		return fmt.Errorf("first Responses stream event must be %s", EventResponseCreated)
 	}
 	if s.created && typeName == EventResponseCreated {
@@ -91,7 +113,7 @@ func (s *SSEWriter) validate(event StreamEvent) error {
 	}
 	switch value := event.(type) {
 	case *ResponseEvent:
-		if typeName != EventResponseCreated && typeName != EventResponseInProgress && !isTerminalEvent(typeName) {
+		if typeName != EventResponseCreated && typeName != EventResponseQueued && typeName != EventResponseInProgress && !isTerminalEvent(typeName) {
 			return fmt.Errorf("event type %s does not match response event payload", typeName)
 		}
 		terminal := isTerminalEvent(typeName)
@@ -142,6 +164,16 @@ func (s *SSEWriter) validate(event StreamEvent) error {
 		if err := s.requireOpenPart(value.ItemID, value.OutputIndex, value.ContentIndex); err != nil {
 			return err
 		}
+	case *OutputTextAnnotationEvent:
+		if typeName != EventOutputTextAnnotationAdded {
+			return fmt.Errorf("event type %s does not match annotation payload", typeName)
+		}
+		if value.AnnotationIndex < 0 {
+			return errors.New("annotation event requires a non-negative annotation_index")
+		}
+		if err := s.requireOpenPart(value.ItemID, value.OutputIndex, value.ContentIndex); err != nil {
+			return err
+		}
 	case *FunctionArgumentsEvent:
 		if typeName != EventFunctionCallArgumentsDelta && typeName != EventFunctionCallArgumentsDone {
 			return fmt.Errorf("event type %s does not match function arguments payload", typeName)
@@ -149,9 +181,24 @@ func (s *SSEWriter) validate(event StreamEvent) error {
 		if _, err := s.openItem(value.ItemID, value.OutputIndex); err != nil {
 			return err
 		}
+	case *ReasoningSummaryPartEvent:
+		if typeName != EventReasoningSummaryPartAdded && typeName != EventReasoningSummaryPartDone {
+			return fmt.Errorf("event type %s does not match reasoning summary part payload", typeName)
+		}
+		state, err := s.openItem(value.ItemID, value.OutputIndex)
+		if err != nil {
+			return err
+		}
+		_, exists := state.summaryParts[value.SummaryIndex]
+		if value.SummaryIndex < 0 || (typeName == EventReasoningSummaryPartAdded && exists) || (typeName == EventReasoningSummaryPartDone && (!exists || state.summaryParts[value.SummaryIndex])) {
+			return errors.New("reasoning summary part event is out of order")
+		}
 	case *ReasoningSummaryEvent:
 		if typeName != EventReasoningSummaryTextDelta && typeName != EventReasoningSummaryTextDone {
 			return fmt.Errorf("event type %s does not match reasoning summary payload", typeName)
+		}
+		if value.SummaryIndex < 0 {
+			return errors.New("reasoning summary event requires a non-negative summary_index")
 		}
 		if _, err := s.openItem(value.ItemID, value.OutputIndex); err != nil {
 			return err
@@ -177,7 +224,7 @@ func (s *SSEWriter) commit(event StreamEvent) {
 		}
 	case *OutputItemEvent:
 		if value.Type == EventOutputItemAdded {
-			s.items[value.Item.ID] = &streamItemState{index: value.OutputIndex, parts: make(map[int]bool)}
+			s.items[value.Item.ID] = &streamItemState{index: value.OutputIndex, parts: make(map[int]bool), summaryParts: make(map[int]bool)}
 			s.indices[value.OutputIndex] = value.Item.ID
 		} else {
 			s.items[value.Item.ID].done = true
@@ -187,6 +234,12 @@ func (s *SSEWriter) commit(event StreamEvent) {
 			s.items[value.ItemID].parts[value.ContentIndex] = false
 		} else {
 			s.items[value.ItemID].parts[value.ContentIndex] = true
+		}
+	case *ReasoningSummaryPartEvent:
+		if value.Type == EventReasoningSummaryPartAdded {
+			s.items[value.ItemID].summaryParts[value.SummaryIndex] = false
+		} else {
+			s.items[value.ItemID].summaryParts[value.SummaryIndex] = true
 		}
 	case *ErrorEvent:
 		s.terminal = true
@@ -225,7 +278,11 @@ func setEventSequence(event StreamEvent, sequence int64) {
 		value.SequenceNumberValue = sequence
 	case *TextDoneEvent:
 		value.SequenceNumberValue = sequence
+	case *OutputTextAnnotationEvent:
+		value.SequenceNumberValue = sequence
 	case *FunctionArgumentsEvent:
+		value.SequenceNumberValue = sequence
+	case *ReasoningSummaryPartEvent:
 		value.SequenceNumberValue = sequence
 	case *ReasoningSummaryEvent:
 		value.SequenceNumberValue = sequence
@@ -235,12 +292,16 @@ func setEventSequence(event StreamEvent, sequence int64) {
 }
 
 func isTerminalEvent(eventType EventType) bool {
-	return eventType == EventResponseCompleted || eventType == EventResponseIncomplete || eventType == EventResponseFailed
+	return eventType == EventResponseCompleted || eventType == EventResponseIncomplete || eventType == EventResponseFailed || eventType == EventResponseCancelled
 }
 
 func responseEventMatchesStatus(eventType EventType, status Status) bool {
 	switch eventType {
-	case EventResponseCreated, EventResponseInProgress:
+	case EventResponseCreated:
+		return status == StatusInProgress || status == StatusQueued
+	case EventResponseQueued:
+		return status == StatusQueued
+	case EventResponseInProgress:
 		return status == StatusInProgress
 	case EventResponseCompleted:
 		return status == StatusCompleted
@@ -248,6 +309,8 @@ func responseEventMatchesStatus(eventType EventType, status Status) bool {
 		return status == StatusIncomplete
 	case EventResponseFailed:
 		return status == StatusFailed
+	case EventResponseCancelled:
+		return status == StatusCancelled
 	default:
 		return false
 	}

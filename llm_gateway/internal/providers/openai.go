@@ -221,6 +221,9 @@ func (p *OpenAIProvider) CreateResponse(ctx context.Context, req ResponsesReques
 		return nil, fmt.Errorf("failed to create Responses request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	if req.Stream {
+		httpReq.Header.Set("Accept", "text/event-stream")
+	}
 	authCtx, err := p.auth.Authenticate(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("authentication failed: %w", err)

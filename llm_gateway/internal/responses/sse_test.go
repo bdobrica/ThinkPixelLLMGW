@@ -105,3 +105,42 @@ func completedEvent() StreamEvent {
 func addedItem(id string, index int) StreamEvent {
 	return &OutputItemEvent{EventBase: EventBase{Type: EventOutputItemAdded}, OutputIndex: index, Item: OutputItem{ID: id, Type: "message"}}
 }
+
+func TestSSEWriterSupportsQueuedReasoningSummaryAnnotationsAndEarlyError(t *testing.T) {
+	output := &flushBuffer{}
+	stream := NewSSEWriter(output)
+	events := []StreamEvent{
+		&ResponseEvent{EventBase: EventBase{Type: EventResponseCreated}, Response: Response{ID: "resp_1", Status: StatusQueued}},
+		&ResponseEvent{EventBase: EventBase{Type: EventResponseQueued}, Response: Response{ID: "resp_1", Status: StatusQueued}},
+		&ResponseEvent{EventBase: EventBase{Type: EventResponseInProgress}, Response: Response{ID: "resp_1", Status: StatusInProgress}},
+		&OutputItemEvent{EventBase: EventBase{Type: EventOutputItemAdded}, OutputIndex: 0, Item: OutputItem{ID: "rs_1", Type: "reasoning"}},
+		&ReasoningSummaryPartEvent{EventBase: EventBase{Type: EventReasoningSummaryPartAdded}, ItemID: "rs_1", OutputIndex: 0, SummaryIndex: 0, Part: SummaryPart{Type: "summary_text"}},
+		&ReasoningSummaryEvent{EventBase: EventBase{Type: EventReasoningSummaryTextDelta}, ItemID: "rs_1", OutputIndex: 0, SummaryIndex: 0, Delta: "thinking"},
+		&ReasoningSummaryEvent{EventBase: EventBase{Type: EventReasoningSummaryTextDone}, ItemID: "rs_1", OutputIndex: 0, SummaryIndex: 0, Text: "thinking"},
+		&ReasoningSummaryPartEvent{EventBase: EventBase{Type: EventReasoningSummaryPartDone}, ItemID: "rs_1", OutputIndex: 0, SummaryIndex: 0, Part: SummaryPart{Type: "summary_text", Text: "thinking"}},
+		&OutputItemEvent{EventBase: EventBase{Type: EventOutputItemDone}, OutputIndex: 0, Item: OutputItem{ID: "rs_1", Type: "reasoning", Status: StatusCompleted}},
+		&OutputItemEvent{EventBase: EventBase{Type: EventOutputItemAdded}, OutputIndex: 1, Item: OutputItem{ID: "msg_1", Type: "message"}},
+		&ContentPartEvent{EventBase: EventBase{Type: EventContentPartAdded}, ItemID: "msg_1", OutputIndex: 1, ContentIndex: 0, Part: OutputContent{Type: "output_text"}},
+		&OutputTextAnnotationEvent{EventBase: EventBase{Type: EventOutputTextAnnotationAdded}, ItemID: "msg_1", OutputIndex: 1, ContentIndex: 0, AnnotationIndex: 0, Annotation: json.RawMessage(`{"type":"url_citation"}`)},
+		&ContentPartEvent{EventBase: EventBase{Type: EventContentPartDone}, ItemID: "msg_1", OutputIndex: 1, ContentIndex: 0, Part: OutputContent{Type: "output_text"}},
+		&OutputItemEvent{EventBase: EventBase{Type: EventOutputItemDone}, OutputIndex: 1, Item: OutputItem{ID: "msg_1", Type: "message", Status: StatusCompleted}},
+		&ResponseEvent{EventBase: EventBase{Type: EventResponseCancelled}, Response: Response{ID: "resp_1", Status: StatusCancelled}},
+	}
+	for _, event := range events {
+		if err := stream.WriteEvent(event); err != nil {
+			t.Fatalf("WriteEvent(%s) failed: %v", event.EventType(), err)
+		}
+	}
+	if !stream.Terminal() {
+		t.Fatal("expected stream to be terminal after response.cancelled")
+	}
+
+	var earlyErrBuf bytes.Buffer
+	earlyStream := NewSSEWriter(&earlyErrBuf)
+	if err := earlyStream.WriteEvent(&ErrorEvent{EventBase: EventBase{Type: EventError}, Code: "provider_error", Message: "boom"}); err != nil {
+		t.Fatalf("expected early error event to succeed, got %v", err)
+	}
+	if !earlyStream.Terminal() {
+		t.Fatal("expected stream to be terminal after error event")
+	}
+}

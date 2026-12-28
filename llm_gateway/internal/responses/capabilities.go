@@ -32,9 +32,7 @@ var providerCapabilities = map[string]Capabilities{
 		Provider: "openai", ResponsesEnabled: true, ResponsesTransport: SupportNative, StateStorage: SupportNative,
 		ReasoningItems: SupportNative, FunctionTools: SupportNative, ParallelFunctionCalls: SupportNative,
 		WebSearch: SupportUnavailable, FileSearch: SupportUnavailable, CodeInterpreter: SupportUnavailable,
-		// Native frame translation is not wired into the HTTP path yet. Keep the
-		// executable gate closed even though the upstream provider supports it.
-		StreamingEvents: SupportUnavailable,
+		StreamingEvents: SupportNative,
 	},
 	"vertexai": {
 		Provider: "vertexai", ResponsesTransport: SupportTranslated, StateStorage: SupportGateway,

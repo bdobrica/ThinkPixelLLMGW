@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -19,6 +20,7 @@ type NativeTransport interface {
 type TransportResponse struct {
 	StatusCode int
 	Body       []byte
+	Stream     io.ReadCloser
 }
 
 type StateStore interface {
@@ -137,48 +139,50 @@ func (o *Orchestrator) Delete(ctx context.Context, owner uuid.UUID, id string) (
 	return &DeletedResponse{ID: id, Object: "response.deleted", Deleted: true}, nil
 }
 
-// CreateNative creates a gateway-owned response envelope while delegating
-// model state to a native Responses provider. Public gateway IDs never expose
-// or accept an upstream response ID.
-func (o *Orchestrator) CreateNative(ctx context.Context, request CreateRequest, options CreateOptions) (*Response, int, error) {
+type preparedNativeCreate struct {
+	responseID      string
+	previous        *string
+	providerPayload []byte
+	parallelAllowed bool
+}
+
+func (o *Orchestrator) prepareNativeCreate(ctx context.Context, request CreateRequest, options CreateOptions, stream bool) (*preparedNativeCreate, error) {
 	if o == nil || o.Store == nil || options.Transport == nil || options.Owner == uuid.Nil {
-		return nil, 0, errors.New("invalid Responses orchestrator configuration")
-	}
-	if request.Stream {
-		return nil, 0, invalid("stream", "unsupported_parameter", "Responses streaming is not enabled until the streaming state machine is installed")
+		return nil, errors.New("invalid Responses orchestrator configuration")
 	}
 	if request.Background {
-		return nil, 0, invalid("background", "unsupported_parameter", "background Responses are not enabled until durable background execution is installed")
+		return nil, invalid("background", "unsupported_parameter", "background Responses are not enabled until durable background execution is installed")
 	}
 	applyDefaults(&request)
+	request.Stream = stream
 	publicPrevious := request.PreviousResponseID
 	if publicPrevious != "" {
 		predecessor, err := o.Store.Get(ctx, options.Owner, publicPrevious)
 		if err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 		if predecessor.ProviderCorrelationID == nil || *predecessor.ProviderCorrelationID == "" {
-			return nil, 0, invalid("previous_response_id", "invalid_value", "previous response cannot be continued on the selected provider")
+			return nil, invalid("previous_response_id", "invalid_value", "previous response cannot be continued on the selected provider")
 		}
 		request.PreviousResponseID = *predecessor.ProviderCorrelationID
 	}
 	if err := o.validateFunctionOutputs(ctx, options.Owner, publicPrevious, request.Input.Items); err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	request.Model = options.ProviderModel
 	providerPayload, err := json.Marshal(request)
 	if err != nil {
-		return nil, 0, fmt.Errorf("marshal provider Responses request: %w", err)
+		return nil, fmt.Errorf("marshal provider Responses request: %w", err)
 	}
 	storedRequest := request
 	storedRequest.PreviousResponseID = publicPrevious
 	storedPayload, err := json.Marshal(storedRequest)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	responseID, err := (IDGenerator{}).NewResponseID()
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	stored := request.Store == nil || *request.Store
 	var previous *string
@@ -187,19 +191,39 @@ func (o *Orchestrator) CreateNative(ctx context.Context, request CreateRequest, 
 	}
 	inputItems, err := persistenceInputItems(responseID, request.Input)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	if err := encryptReasoningItems(o.Store, inputItems); err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	if err := o.Store.Create(ctx, CreateRecord{ID: responseID, APIKeyID: options.Owner, PreviousResponseID: previous,
 		Model: options.ProviderModel, Stored: stored, Request: storedPayload}, inputItems); err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	if err := o.Store.MarkInProgress(ctx, options.Owner, responseID); err != nil {
+		return nil, err
+	}
+	return &preparedNativeCreate{
+		responseID:      responseID,
+		previous:        previous,
+		providerPayload: providerPayload,
+		parallelAllowed: request.ParallelToolCalls == nil || *request.ParallelToolCalls,
+	}, nil
+}
+
+// CreateNative creates a gateway-owned response envelope while delegating
+// model state to a native Responses provider. Public gateway IDs never expose
+// or accept an upstream response ID.
+func (o *Orchestrator) CreateNative(ctx context.Context, request CreateRequest, options CreateOptions) (*Response, int, error) {
+	if request.Stream {
+		return nil, 0, invalid("stream", "unsupported_parameter", "use CreateNativeStream for streaming Responses requests")
+	}
+	prepared, err := o.prepareNativeCreate(ctx, request, options, false)
+	if err != nil {
 		return nil, 0, err
 	}
-	providerResponse, err := options.Transport.CreateResponse(ctx, providerPayload, false)
+	responseID, previous := prepared.responseID, prepared.previous
+	providerResponse, err := options.Transport.CreateResponse(ctx, prepared.providerPayload, false)
 	if err != nil {
 		failure := json.RawMessage(`{"code":"provider_error","message":"provider request failed"}`)
 		_ = o.Store.Complete(ctx, options.Owner, responseID, TerminalUpdate{Status: StatusFailed, Error: failure})
@@ -222,7 +246,7 @@ func (o *Orchestrator) CreateNative(ctx context.Context, request CreateRequest, 
 		_ = o.Store.Complete(ctx, options.Owner, responseID, TerminalUpdate{Status: StatusFailed, Error: failure})
 		return nil, 0, errors.New("provider Responses response omitted id")
 	}
-	if err := normalizeFunctionCalls(&result, request.ParallelToolCalls == nil || *request.ParallelToolCalls); err != nil {
+	if err := normalizeFunctionCalls(&result, prepared.parallelAllowed); err != nil {
 		failure := json.RawMessage(`{"code":"invalid_provider_response","message":"provider returned invalid function calls"}`)
 		_ = o.Store.Complete(ctx, options.Owner, responseID, TerminalUpdate{Status: StatusFailed, Error: failure})
 		return nil, 0, fmt.Errorf("validate provider function calls: %w", err)
@@ -232,22 +256,30 @@ func (o *Orchestrator) CreateNative(ctx context.Context, request CreateRequest, 
 	}
 	result.ID = responseID
 	result.PreviousResponseID = previous
-	outputItems, err := persistenceOutputItems(responseID, result.Output)
-	if err != nil {
+	if err := o.persistTerminalResponse(ctx, options.Owner, responseID, &result); err != nil {
 		return nil, 0, err
 	}
+	return &result, providerResponse.StatusCode, nil
+}
+
+func (o *Orchestrator) persistTerminalResponse(ctx context.Context, owner uuid.UUID, responseID string, result *Response) error {
+	outputItems, err := persistenceOutputItems(responseID, result.Output)
+	if err != nil {
+		return err
+	}
 	if err := encryptReasoningItems(o.Store, outputItems); err != nil {
-		return nil, 0, err
+		return err
 	}
 	usage, _ := json.Marshal(result.Usage)
 	failure, _ := json.Marshal(result.Error)
 	incomplete, _ := json.Marshal(result.IncompleteDetails)
-	if err := o.Store.Complete(ctx, options.Owner, responseID, TerminalUpdate{Status: result.Status, Items: outputItems,
-		Usage: nullableJSON(result.Usage, usage), Error: nullableJSON(result.Error, failure),
-		IncompleteDetails: nullableJSON(result.IncompleteDetails, incomplete)}); err != nil {
-		return nil, 0, err
-	}
-	return &result, providerResponse.StatusCode, nil
+	return o.Store.Complete(ctx, owner, responseID, TerminalUpdate{
+		Status:            result.Status,
+		Items:             outputItems,
+		Usage:             nullableJSON(result.Usage, usage),
+		Error:             nullableJSON(result.Error, failure),
+		IncompleteDetails: nullableJSON(result.IncompleteDetails, incomplete),
+	})
 }
 
 type UpstreamError struct {

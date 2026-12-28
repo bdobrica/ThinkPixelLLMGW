@@ -27,7 +27,7 @@ func (t nativeResponsesTransport) CreateResponse(ctx context.Context, payload []
 	if err != nil {
 		return nil, err
 	}
-	return &responses.TransportResponse{StatusCode: result.StatusCode, Body: result.Body}, nil
+	return &responses.TransportResponse{StatusCode: result.StatusCode, Body: result.Body, Stream: result.Stream}, nil
 }
 
 func (d *Dependencies) handleResponseResource(w http.ResponseWriter, r *http.Request) {
@@ -142,9 +142,13 @@ func (d *Dependencies) handleResponses(w http.ResponseWriter, r *http.Request) {
 		writeResponsesValidationError(w, err)
 		return
 	}
-	nativeProvider, ok := provider.(providers.ResponsesProvider)
+	nativeProvider, ok := providers.AsResponsesProvider(provider)
 	if !ok || providerCaps.ResponsesTransport != responses.SupportNative {
 		writeResponsesUnsupported(w, "model", "item-aware translation is not enabled for the selected provider")
+		return
+	}
+	if d.Responses == nil {
+		writeResponsesError(w, http.StatusServiceUnavailable, nil, "server_error", "Responses service unavailable")
 		return
 	}
 	allowed, remaining, resetAt, err := d.RateLimit.AllowWithDetails(r.Context(), apiKey.ID, apiKey.RateLimitPerMinute)
@@ -171,25 +175,21 @@ func (d *Dependencies) handleResponses(w http.ResponseWriter, r *http.Request) {
 		writeResponsesError(w, http.StatusInternalServerError, nil, "server_error", "invalid API key identity")
 		return
 	}
-	result, status, err := d.Responses.CreateNative(r.Context(), *request, responses.CreateOptions{Owner: owner, ProviderModel: providerModel,
-		Transport: nativeResponsesTransport{provider: nativeProvider}})
+	options := responses.CreateOptions{
+		Owner:         owner,
+		ProviderModel: providerModel,
+		Transport:     nativeResponsesTransport{provider: nativeProvider},
+	}
+	if request.Stream {
+		d.handleResponsesStream(w, r, start, requestID, apiKey.ID, apiKey.Name, apiKey.Tags, provider.Type(), providerModel, *request, details, options)
+		return
+	}
+	result, status, err := d.Responses.CreateNative(r.Context(), *request, options)
 	if err != nil {
-		var upstream *responses.UpstreamError
-		if errors.As(err, &upstream) {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(upstream.StatusCode)
-			_, _ = w.Write(upstream.Body)
-			return
-		}
-		if errors.Is(err, responses.ErrNotFound) {
-			writeResponsesError(w, http.StatusNotFound, nil, "not_found", "response not found")
-			return
-		}
-		if _, ok := err.(*responses.ValidationError); ok {
-			writeResponsesValidationError(w, err)
-			return
-		}
-		writeResponsesError(w, http.StatusBadGateway, nil, "provider_error", "provider error")
+		d.enqueueLogRecord(&logging.LogRecord{Timestamp: time.Now(), RequestID: requestID, APIKeyID: apiKey.ID, APIKeyName: apiKey.Name,
+			Provider: provider.Type(), Model: providerModel, Alias: request.Model, ProviderMs: time.Since(start).Milliseconds(),
+			GatewayMs: time.Since(start).Milliseconds(), Error: err.Error(), RequestPayload: map[string]any{"model": request.Model}})
+		writeResponsesCreateError(w, err)
 		return
 	}
 	usage := result.Usage
@@ -204,20 +204,168 @@ func (d *Dependencies) handleResponses(w http.ResponseWriter, r *http.Request) {
 	if actualCost > 0 && d.BillingWorker != nil {
 		d.enqueueBillingUpdate(requestID, &billing.BillingUpdate{APIKeyID: apiKey.ID, CostUSD: actualCost, Timestamp: time.Now()})
 	}
-	if usage != nil && d.UsageWorker != nil {
-		apiKeyID, requestUUID, parseErr := parseUsageRecordIDs(apiKey.ID, requestID)
-		if parseErr == nil {
-			d.enqueueUsageRecord(requestID, &models.UsageRecord{ID: uuid.New(), APIKeyID: apiKeyID, RequestID: requestUUID,
-				ModelName: request.Model, Endpoint: "/v1/responses", InputTokens: usage.InputTokens, OutputTokens: usage.OutputTokens,
-				CachedTokens: usage.InputTokensDetails.CachedTokens, ReasoningTokens: usage.OutputTokensDetails.ReasoningTokens,
-				ResponseTimeMS: int(time.Since(start).Milliseconds()), StatusCode: status})
+	if usage != nil {
+		if d.UsageWorker != nil {
+			apiKeyID, requestUUID, parseErr := parseUsageRecordIDs(apiKey.ID, requestID)
+			if parseErr == nil {
+				d.enqueueUsageRecord(requestID, &models.UsageRecord{ID: uuid.New(), APIKeyID: apiKeyID, RequestID: requestUUID,
+					ModelName: request.Model, Endpoint: "/v1/responses", InputTokens: usage.InputTokens, OutputTokens: usage.OutputTokens,
+					CachedTokens: usage.InputTokensDetails.CachedTokens, ReasoningTokens: usage.OutputTokensDetails.ReasoningTokens,
+					ResponseTimeMS: int(time.Since(start).Milliseconds()), StatusCode: status})
+			}
 		}
-		d.Metrics.RecordRequest(apiKey.ID, apiKey.Name, apiKey.Tags, usage.InputTokens, usage.InputTokensDetails.CachedTokens,
-			usage.OutputTokens, actualCost, time.Since(start))
+		if d.Metrics != nil {
+			d.Metrics.RecordRequest(apiKey.ID, apiKey.Name, apiKey.Tags, usage.InputTokens, usage.InputTokensDetails.CachedTokens,
+				usage.OutputTokens, actualCost, time.Since(start))
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(result)
+}
+
+func (d *Dependencies) handleResponsesStream(
+	w http.ResponseWriter,
+	r *http.Request,
+	start time.Time,
+	requestID string,
+	apiKeyID string,
+	apiKeyName string,
+	apiKeyTags map[string]string,
+	providerType string,
+	providerModel string,
+	request responses.CreateRequest,
+	details *storage.ModelWithDetails,
+	options responses.CreateOptions,
+) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeResponsesError(w, http.StatusInternalServerError, nil, "server_error", "streaming not supported")
+		return
+	}
+
+	openWriter := func(statusCode int) (*responses.SSEWriter, error) {
+		responseController := http.NewResponseController(w)
+		if err := responseController.SetWriteDeadline(time.Time{}); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			return nil, fmt.Errorf("failed to initialize streaming response: %w", err)
+		}
+		responses.SetSSEHeaders(w.Header())
+		w.WriteHeader(statusCode)
+		flusher.Flush()
+		return responses.NewSSEWriter(w), nil
+	}
+
+	summary, status, err := d.Responses.CreateNativeStream(r.Context(), request, options, openWriter)
+	if err != nil {
+		d.enqueueLogRecord(&logging.LogRecord{Timestamp: time.Now(), RequestID: requestID, APIKeyID: apiKeyID, APIKeyName: apiKeyName,
+			Provider: providerType, Model: providerModel, Alias: request.Model, ProviderMs: time.Since(start).Milliseconds(),
+			GatewayMs: time.Since(start).Milliseconds(), Error: err.Error(), RequestPayload: map[string]any{"model": request.Model, "stream": true}})
+		writeResponsesCreateError(w, err)
+		return
+	}
+
+	inputTokens, outputTokens, cachedTokens, reasoningTokens := 0, 0, 0, 0
+	actualCost := 0.0
+	if summary.UsageReported && summary.Usage != nil {
+		inputTokens = summary.Usage.InputTokens
+		outputTokens = summary.Usage.OutputTokens
+		cachedTokens = summary.Usage.InputTokensDetails.CachedTokens
+		reasoningTokens = summary.Usage.OutputTokensDetails.ReasoningTokens
+		actualCost = details.CalculateCost(models.UsageRecord{
+			InputTokens:     inputTokens,
+			OutputTokens:    outputTokens,
+			CachedTokens:    cachedTokens,
+			ReasoningTokens: reasoningTokens,
+		})
+	}
+
+	accountingStatus := "reported"
+	if !summary.UsageReported {
+		accountingStatus = "unknown"
+		reason := summary.MissingReason
+		if reason == "" {
+			reason = "provider_missing"
+		}
+		if d.Metrics != nil {
+			d.Metrics.RecordStreamUsageMissing(providerType, providerModel, reason)
+		}
+		proxyLogger.Warn("responses stream usage unavailable", "request_id", requestID, "api_key_id", apiKeyID,
+			"provider", providerType, "model", providerModel, "response_id", summary.ResponseID, "reason", reason)
+	}
+
+	elapsed := time.Since(start)
+	d.enqueueLogRecord(&logging.LogRecord{
+		Timestamp:      time.Now(),
+		RequestID:      requestID,
+		APIKeyID:       apiKeyID,
+		APIKeyName:     apiKeyName,
+		Provider:       providerType,
+		Model:          providerModel,
+		Alias:          request.Model,
+		ProviderMs:     elapsed.Milliseconds(),
+		GatewayMs:      elapsed.Milliseconds(),
+		CostUSD:        actualCost,
+		Error:          summary.ErrorText,
+		RequestPayload: map[string]any{"model": request.Model, "response_id": summary.ResponseID, "stream": true},
+		ResponsePayload: map[string]any{
+			"stream":            true,
+			"response_id":       summary.ResponseID,
+			"status":            summary.Status,
+			"completed":         summary.Completed,
+			"events":            summary.EventCount,
+			"input_tokens":      inputTokens,
+			"output_tokens":     outputTokens,
+			"cached_tokens":     cachedTokens,
+			"reasoning_tokens":  reasoningTokens,
+			"usage_reported":    summary.UsageReported,
+			"accounting_status": accountingStatus,
+		},
+	})
+	if actualCost > 0 && d.BillingWorker != nil {
+		d.enqueueBillingUpdate(requestID, &billing.BillingUpdate{APIKeyID: apiKeyID, CostUSD: actualCost, Timestamp: time.Now()})
+	}
+	if d.UsageWorker != nil {
+		apiKeyUUID, requestUUID, parseErr := parseUsageRecordIDs(apiKeyID, requestID)
+		if parseErr == nil {
+			d.enqueueUsageRecord(requestID, &models.UsageRecord{
+				ID:              uuid.New(),
+				APIKeyID:        apiKeyUUID,
+				RequestID:       requestUUID,
+				ModelName:       request.Model,
+				Endpoint:        "/v1/responses",
+				InputTokens:     inputTokens,
+				OutputTokens:    outputTokens,
+				CachedTokens:    cachedTokens,
+				ReasoningTokens: reasoningTokens,
+				ResponseTimeMS:  int(elapsed.Milliseconds()),
+				StatusCode:      status,
+				ErrorMessage:    summary.ErrorText,
+			})
+		}
+	}
+	if d.Metrics != nil {
+		d.Metrics.RecordRequest(apiKeyID, apiKeyName, apiKeyTags, inputTokens, cachedTokens, outputTokens, actualCost, elapsed)
+	}
+}
+
+func writeResponsesCreateError(w http.ResponseWriter, err error) {
+	var upstream *responses.UpstreamError
+	if errors.As(err, &upstream) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(upstream.StatusCode)
+		_, _ = w.Write(upstream.Body)
+		return
+	}
+	if errors.Is(err, responses.ErrNotFound) {
+		writeResponsesError(w, http.StatusNotFound, nil, "not_found", "response not found")
+		return
+	}
+	var validation *responses.ValidationError
+	if errors.As(err, &validation) {
+		writeResponsesValidationError(w, err)
+		return
+	}
+	writeResponsesError(w, http.StatusBadGateway, nil, "provider_error", "provider error")
 }
 
 func writeResponsesValidationError(w http.ResponseWriter, err error) {

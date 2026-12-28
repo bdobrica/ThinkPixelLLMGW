@@ -30,8 +30,8 @@ func TestDatedCompatibilitySnapshotMatchesExecutableGates(t *testing.T) {
 	if snapshot.SnapshotDate != "2026-08-25" || snapshot.ReleaseStage != "experimental" {
 		t.Fatalf("unexpected compatibility baseline: %#v", snapshot)
 	}
-	if !snapshot.Operations["create"] || !snapshot.Operations["retrieve"] || !snapshot.Operations["delete"] ||
-		snapshot.Operations["stream"] || snapshot.Operations["cancel"] || snapshot.Operations["background"] {
+	if !snapshot.Operations["create"] || !snapshot.Operations["stream"] || !snapshot.Operations["retrieve"] || !snapshot.Operations["delete"] ||
+		snapshot.Operations["cancel"] || snapshot.Operations["background"] {
 		t.Fatalf("operation claims exceed the qualified surface: %#v", snapshot.Operations)
 	}
 	for _, providerType := range []string{"vertexai", "bedrock"} {
@@ -41,11 +41,11 @@ func TestDatedCompatibilitySnapshotMatchesExecutableGates(t *testing.T) {
 		}
 	}
 	openAI, _ := ProviderCapabilities("openai")
-	if snapshot.Providers["openai"] != "native_non_streaming" || openAI.StreamingEvents != SupportUnavailable {
-		t.Fatal("OpenAI streaming must remain outside the advertised baseline")
+	if snapshot.Providers["openai"] != "native_streaming" || openAI.StreamingEvents != SupportNative {
+		t.Fatal("OpenAI streaming snapshot does not match executable capability gate")
 	}
-	if len(snapshot.StreamEvents) != 0 {
-		t.Fatal("typed but unwired stream events must not be advertised")
+	if len(snapshot.StreamEvents) == 0 {
+		t.Fatal("native OpenAI streaming baseline must list advertised stream events")
 	}
 }
 
@@ -213,8 +213,12 @@ func TestProviderCapabilityMatrix(t *testing.T) {
 	}
 
 	model := ResolveModelCapabilities(openAI, true, true, true, true, true)
-	if !model.Responses || !model.Reasoning || !model.FunctionTools || !model.ParallelFunctionCalls || model.Streaming {
+	if !model.Responses || !model.Reasoning || !model.FunctionTools || !model.ParallelFunctionCalls || !model.Streaming {
 		t.Fatalf("unexpected resolved model capabilities: %#v", model)
+	}
+	nonStreamingModel := ResolveModelCapabilities(openAI, true, true, true, false, true)
+	if nonStreamingModel.Streaming {
+		t.Fatal("model catalog flag must be able to disable streaming")
 	}
 	if model.WebSearch {
 		t.Fatal("model catalog flag must not override unavailable provider feature")
@@ -224,11 +228,12 @@ func TestProviderCapabilityMatrix(t *testing.T) {
 func TestProviderConformanceRejectsUnqualifiedWorkBeforeExecution(t *testing.T) {
 	tests := []struct {
 		name, provider, body, param string
+		supportsStreaming           bool
 	}{
-		{"OpenAI streaming", "openai", `{"model":"test","input":"hello","stream":true}`, "stream"},
-		{"OpenAI hosted web search", "openai", `{"model":"test","input":"hello","tools":[{"type":"web_search"}]}`, "tools[0]"},
-		{"Vertex translation", "vertexai", `{"model":"test","input":"hello"}`, "model"},
-		{"Bedrock translation", "bedrock", `{"model":"test","input":"hello"}`, "model"},
+		{"OpenAI model without streaming flag", "openai", `{"model":"test","input":"hello","stream":true}`, "stream", false},
+		{"OpenAI hosted web search", "openai", `{"model":"test","input":"hello","tools":[{"type":"web_search"}]}`, "tools[0]", true},
+		{"Vertex translation", "vertexai", `{"model":"test","input":"hello"}`, "model", true},
+		{"Bedrock translation", "bedrock", `{"model":"test","input":"hello"}`, "model", true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -240,7 +245,7 @@ func TestProviderConformanceRejectsUnqualifiedWorkBeforeExecution(t *testing.T) 
 			if !ok {
 				t.Fatalf("missing provider %q", test.provider)
 			}
-			capabilities := ResolveModelCapabilities(provider, true, true, true, true, true)
+			capabilities := ResolveModelCapabilities(provider, true, true, true, test.supportsStreaming, true)
 			err = ValidateCapabilities(*request, capabilities)
 			var validationError *ValidationError
 			if !errors.As(err, &validationError) || validationError.Param != test.param {

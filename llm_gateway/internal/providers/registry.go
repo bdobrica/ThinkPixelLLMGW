@@ -45,6 +45,10 @@ func newManagedProvider(provider Provider) *managedProvider {
 	return &managedProvider{Provider: provider}
 }
 
+func (p *managedProvider) Unwrap() Provider {
+	return p.Provider
+}
+
 func (p *managedProvider) Close() error {
 	p.closeOnce.Do(func() {
 		p.closeErr = p.Provider.Close()

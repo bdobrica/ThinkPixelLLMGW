@@ -37,6 +37,38 @@ func TestOpenAIProviderCreateResponseUsesNativeEndpoint(t *testing.T) {
 	}
 }
 
+func TestOpenAIProviderCreateResponseStreaming(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/responses" || r.Header.Get("Accept") != "text/event-stream" {
+			t.Fatalf("unexpected request: path=%s accept=%q", r.URL.Path, r.Header.Get("Accept"))
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("event: response.created\ndata: {\"type\":\"response.created\"}\n\n"))
+	}))
+	defer server.Close()
+	providerValue, err := NewOpenAIProvider(ProviderConfig{ID: "id", Name: "test", Credentials: map[string]string{"api_key": "test-key"}, Config: map[string]any{"base_url": server.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	provider := providerValue.(*OpenAIProvider)
+	response, err := provider.CreateResponse(context.Background(), ResponsesRequest{Payload: []byte(`{"model":"gpt-test","input":"hi","stream":true}`), Stream: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.Stream == nil {
+		t.Fatal("expected streaming response body")
+	}
+	defer response.Stream.Close()
+	body, err := io.ReadAll(response.Stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "event: response.created") {
+		t.Fatalf("unexpected stream body: %s", body)
+	}
+}
+
 func TestOpenAIProviderTimesOutStalledUpstream(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(200 * time.Millisecond)

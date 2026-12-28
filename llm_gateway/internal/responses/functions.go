@@ -61,6 +61,10 @@ func applyFunctionItem(itemType string, callID *string, _ json.RawMessage, unres
 }
 
 func normalizeFunctionCalls(response *Response, parallelAllowed bool) error {
+	return validateFunctionCalls(response, parallelAllowed, true)
+}
+
+func validateFunctionCalls(response *Response, parallelAllowed, assignIDs bool) error {
 	callCount := 0
 	seen := map[string]struct{}{}
 	for index := range response.Output {
@@ -76,11 +80,13 @@ func normalizeFunctionCalls(response *Response, parallelAllowed bool) error {
 			return fmt.Errorf("duplicate provider call_id %q", item.CallID)
 		}
 		seen[item.CallID] = struct{}{}
-		id, err := (IDGenerator{}).NewItemID()
-		if err != nil {
-			return err
+		if assignIDs {
+			id, err := (IDGenerator{}).NewItemID()
+			if err != nil {
+				return err
+			}
+			item.ID = id
 		}
-		item.ID = id
 		if item.Status == "" {
 			item.Status = StatusCompleted
 		}

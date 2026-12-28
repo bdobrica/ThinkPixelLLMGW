@@ -9,20 +9,25 @@ type EventType string
 
 const (
 	EventResponseCreated            EventType = "response.created"
+	EventResponseQueued             EventType = "response.queued"
 	EventResponseInProgress         EventType = "response.in_progress"
 	EventResponseCompleted          EventType = "response.completed"
 	EventResponseIncomplete         EventType = "response.incomplete"
 	EventResponseFailed             EventType = "response.failed"
+	EventResponseCancelled          EventType = "response.cancelled"
 	EventOutputItemAdded            EventType = "response.output_item.added"
 	EventOutputItemDone             EventType = "response.output_item.done"
 	EventContentPartAdded           EventType = "response.content_part.added"
 	EventContentPartDone            EventType = "response.content_part.done"
 	EventOutputTextDelta            EventType = "response.output_text.delta"
 	EventOutputTextDone             EventType = "response.output_text.done"
+	EventOutputTextAnnotationAdded  EventType = "response.output_text.annotation.added"
 	EventRefusalDelta               EventType = "response.refusal.delta"
 	EventRefusalDone                EventType = "response.refusal.done"
 	EventFunctionCallArgumentsDelta EventType = "response.function_call_arguments.delta"
 	EventFunctionCallArgumentsDone  EventType = "response.function_call_arguments.done"
+	EventReasoningSummaryPartAdded  EventType = "response.reasoning_summary_part.added"
+	EventReasoningSummaryPartDone   EventType = "response.reasoning_summary_part.done"
 	EventReasoningSummaryTextDelta  EventType = "response.reasoning_summary_text.delta"
 	EventReasoningSummaryTextDone   EventType = "response.reasoning_summary_text.done"
 	EventError                      EventType = "error"
@@ -77,12 +82,29 @@ type TextDoneEvent struct {
 	Refusal      string `json:"refusal,omitempty"`
 }
 
+type OutputTextAnnotationEvent struct {
+	EventBase
+	ItemID          string          `json:"item_id"`
+	OutputIndex     int             `json:"output_index"`
+	ContentIndex    int             `json:"content_index"`
+	AnnotationIndex int             `json:"annotation_index"`
+	Annotation      json.RawMessage `json:"annotation"`
+}
+
 type FunctionArgumentsEvent struct {
 	EventBase
 	ItemID      string `json:"item_id"`
 	OutputIndex int    `json:"output_index"`
 	Delta       string `json:"delta,omitempty"`
 	Arguments   string `json:"arguments,omitempty"`
+}
+
+type ReasoningSummaryPartEvent struct {
+	EventBase
+	ItemID       string      `json:"item_id"`
+	OutputIndex  int         `json:"output_index"`
+	SummaryIndex int         `json:"summary_index"`
+	Part         SummaryPart `json:"part"`
 }
 
 type ReasoningSummaryEvent struct {
@@ -112,7 +134,7 @@ func DecodeStreamEvent(data []byte) (StreamEvent, error) {
 	}
 	var event StreamEvent
 	switch discriminator.Type {
-	case EventResponseCreated, EventResponseInProgress, EventResponseCompleted, EventResponseIncomplete, EventResponseFailed:
+	case EventResponseCreated, EventResponseQueued, EventResponseInProgress, EventResponseCompleted, EventResponseIncomplete, EventResponseFailed, EventResponseCancelled:
 		event = &ResponseEvent{}
 	case EventOutputItemAdded, EventOutputItemDone:
 		event = &OutputItemEvent{}
@@ -122,8 +144,12 @@ func DecodeStreamEvent(data []byte) (StreamEvent, error) {
 		event = &TextDeltaEvent{}
 	case EventOutputTextDone, EventRefusalDone:
 		event = &TextDoneEvent{}
+	case EventOutputTextAnnotationAdded:
+		event = &OutputTextAnnotationEvent{}
 	case EventFunctionCallArgumentsDelta, EventFunctionCallArgumentsDone:
 		event = &FunctionArgumentsEvent{}
+	case EventReasoningSummaryPartAdded, EventReasoningSummaryPartDone:
+		event = &ReasoningSummaryPartEvent{}
 	case EventReasoningSummaryTextDelta, EventReasoningSummaryTextDone:
 		event = &ReasoningSummaryEvent{}
 	case EventError:

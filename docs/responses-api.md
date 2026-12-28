@@ -3,7 +3,7 @@
 **Contract snapshot:** August 25, 2026
 **Authoritative reference:** [OpenAI create response API](https://developers.openai.com/api/reference/resources/responses/methods/create)
 
-The gateway implements `/v1/responses` as a separate, item-oriented protocol. The entire route family is experimental and absent by default; operators must set `RESPONSES_API_ENABLED=true` for a controlled canary. When enabled, `POST /v1/responses` accepts non-streaming requests for models routed to a native OpenAI provider. Stored responses can be retrieved with `GET /v1/responses/{response_id}` and soft-deleted with `DELETE /v1/responses/{response_id}`. These routes use the same API-key authentication and tenant boundary as creation.
+The gateway implements `/v1/responses` as a separate, item-oriented protocol. The entire route family is experimental and absent by default; operators must set `RESPONSES_API_ENABLED=true` for a controlled canary. When enabled, `POST /v1/responses` accepts non-streaming and SSE streaming requests for models routed to a native OpenAI provider. Stored responses can be retrieved with `GET /v1/responses/{response_id}` and soft-deleted with `DELETE /v1/responses/{response_id}`. These routes use the same API-key authentication and tenant boundary as creation.
 
 The snapshot is intentionally explicit. A future OpenAI field or item type is not automatically supported merely because the gateway can decode JSON. Unsupported top-level fields, input variants, tools, includes, and incompatible parameter combinations fail validation before a provider request can become billable.
 
@@ -30,12 +30,12 @@ The contract requires `model` and `input` for this gateway. `truncation` accepts
 
 | Capability | OpenAI | Vertex AI | AWS Bedrock |
 |---|---|---|---|
-| Responses transport | Native non-streaming enabled | Gateway translation planned | Gateway translation planned |
+| Responses transport | Native non-streaming & streaming enabled | Gateway translation planned | Gateway translation planned |
 | Continuation state | Provider-managed, gateway ID mapping | Gateway-managed planned | Gateway-managed planned |
 | Reasoning items | Native enabled when the model catalog permits | Unavailable until a lossless mapping exists | Unavailable until a lossless mapping exists |
 | Function tools | Native enabled when the model catalog permits | Translation planned | Unavailable until native tool translation exists |
 | Parallel function calls | Native enabled when the model catalog permits | Translation planned | Unavailable |
-| Responses SSE events | Typed encoder/state machine implemented; route wiring pending | Gateway translation planned | Gateway translation planned |
+| Responses SSE events | Native SSE translation enabled when the model catalog permits | Gateway translation planned | Gateway translation planned |
 | Web search | Disabled pending hosted-tool framework | Disabled | Disabled |
 | File search | Disabled pending hosted-tool framework | Disabled | Disabled |
 | Code interpreter | Disabled pending hardened sandbox | Disabled | Disabled |
@@ -58,7 +58,7 @@ For future translated routes, the gateway context assembler replays ordered stor
 
 ## Explicitly deferred
 
-Streaming and background creation are explicitly rejected until provider-stream translation and the HTTP streaming path (and, for background work, durable execution) are installed. Cancellation, retrieval query options/event replay, translated providers, conversations, prompts, MCP, computer use, image generation, remote shell, and newer item/tool variants remain deferred. They must be added with typed schemas, validation, capability gates, fixtures, and documentation before being accepted.
+Background creation is explicitly rejected until durable background execution is installed. Cancellation, retrieval query options/event replay, translated providers (Vertex AI and Bedrock), conversations, prompts, MCP, computer use, image generation, remote shell, and newer item/tool variants remain deferred. They must be added with typed schemas, validation, capability gates, fixtures, and documentation before being accepted.
 
 ## Resource operations foundation
 
@@ -78,15 +78,15 @@ Registration is not authorization. Hosted tools remain default-disabled and a ca
 
 No production executor is registered or wired into response orchestration yet, so the capability matrix still correctly reports web search, file search, and code interpreter as unavailable. The web-search backend and egress policy, tenant-owned file/vector lifecycle, hardened code sandbox, durable execution records, metrics/circuit breakers, and model-resumption loop remain required before any hosted tool can be enabled.
 
-## Streaming foundation
+## Streaming
 
-Step 25 begins with a gateway-owned SSE encoder/state machine. It emits one named `event:` line and one JSON `data:` line per frame, assigns every event a monotonically increasing `sequence_number`, and flushes after each complete frame. It rejects deltas before their item/content add events, mismatched indices, duplicate items, events after item or response completion, and usage on non-terminal response snapshots. JSON framing preserves valid UTF-8 and escapes embedded newlines without leaking provider-specific frames or Chat Completions `[DONE]` markers.
+The gateway owns the Responses SSE encoder/state machine. It emits one named `event:` line and one JSON `data:` line per frame, assigns every event a monotonically increasing `sequence_number`, and flushes after each complete frame. It rejects deltas before their item/content add events, mismatched indices, duplicate items, events after item or response completion, and usage on non-terminal response snapshots. JSON framing preserves valid UTF-8 and escapes embedded newlines without leaking provider-specific frames or Chat Completions `[DONE]` markers.
 
-This foundation is not yet connected to `POST /v1/responses`; `stream: true` continues to fail explicitly. Native provider frame parsing and ID rewriting, translated-provider event production, request-cancellation propagation, terminal persistence/billing, hosted-tool events, journal replay, and HTTP/SDK compatibility tests remain required before streaming is enabled.
+For native OpenAI routes where the model catalog allows streaming, `POST /v1/responses` with `stream: true` clears the per-response write deadline, parses named upstream SSE frames independently of network read boundaries, rewrites upstream response and item IDs to gateway-owned namespaces, persists terminal state before emitting the terminal event, and records terminal usage and cost. If a stream is interrupted or terminates without provider-reported usage, the gateway persists a failed/unknown accounting outcome and increments the missing-usage metric without claiming zero-cost success. Translated-provider event production, hosted-tool streaming events, journal replay, and live official-SDK qualification remain pending.
 
 ## Step 27 qualification baseline
 
-The machine-readable `testdata/compatibility_snapshot.json` manifest is the release claim boundary, not a list of everything represented by internal types. Contract tests keep that dated manifest aligned with executable provider gates: OpenAI native non-streaming create/retrieve/delete are experimental, Vertex AI and Bedrock Responses translations are disabled, and no SSE events, cancellation, background execution, or hosted tools are advertised yet.
+The machine-readable `testdata/compatibility_snapshot.json` manifest is the release claim boundary, not a list of everything represented by internal types. Contract tests keep that dated manifest aligned with executable provider gates: OpenAI native non-streaming and streaming create/retrieve/delete are experimental, Vertex AI and Bedrock Responses translations are disabled, and cancellation, background execution, and hosted tools remain disabled.
 
 Promotion requires the remaining Step 27 SDK, provider, state/recovery, security, billing, load/soak, and drift suites. A typed implementation or upstream capability alone is not sufficient to expand the manifest. Roll back a canary by setting `RESPONSES_API_ENABLED=false` and restarting the gateway; existing state remains subject to its configured retention policy.
 

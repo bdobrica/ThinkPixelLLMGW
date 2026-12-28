@@ -52,6 +52,26 @@ type ResponsesProvider interface {
 	CreateResponse(context.Context, ResponsesRequest) (*ResponsesResponse, error)
 }
 
+// AsResponsesProvider extracts the optional native Responses capability from a
+// provider, unwrapping registry lifecycle wrappers when present.
+func AsResponsesProvider(provider Provider) (ResponsesProvider, bool) {
+	for provider != nil {
+		if native, ok := provider.(ResponsesProvider); ok {
+			return native, true
+		}
+		wrapper, ok := provider.(interface{ Unwrap() Provider })
+		if !ok {
+			return nil, false
+		}
+		next := wrapper.Unwrap()
+		if next == provider {
+			return nil, false
+		}
+		provider = next
+	}
+	return nil, false
+}
+
 // StreamEvent represents a single event in a streaming response
 type StreamEvent struct {
 	Data  []byte
