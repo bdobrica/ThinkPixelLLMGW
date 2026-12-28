@@ -182,6 +182,12 @@ func TestCreateRequestValidation(t *testing.T) {
 		{"custom tool invalid grammar syntax", `{"model":"gpt-5.1","input":"hello","tools":[{"type":"custom","name":"apply_patch","format":{"type":"grammar","syntax":"ebnf","definition":"x"}}]}`, "tools[0].format.syntax", "invalid_value"},
 		{"invalid message phase", `{"model":"gpt-5.1","input":[{"type":"message","role":"assistant","phase":"thinking","content":"hi"}]}`, "input[0].phase", "invalid_value"},
 		{"invalid function_call namespace", `{"model":"gpt-5.1","input":[{"type":"function_call","call_id":"call_1","namespace":"bad ns","name":"echo","arguments":"{}"}]}`, "input[0].namespace", "invalid_value"},
+		{"invalid reasoning context", `{"model":"gpt-6-luna","input":"hello","reasoning":{"effort":"medium","context":"last_turn"}}`, "reasoning.context", "invalid_value"},
+		{"additional_tools missing role", `{"model":"gpt-6-luna","input":[{"type":"additional_tools","id":"at_1","tools":[]},{"type":"message","role":"user","content":"hi"}]}`, "input[0].role", "missing_required_parameter"},
+		{"additional_tools invalid role", `{"model":"gpt-6-luna","input":[{"type":"additional_tools","id":"at_1","role":"user","tools":[]},{"type":"message","role":"user","content":"hi"}]}`, "input[0].role", "invalid_value"},
+		{"additional_tools missing tools", `{"model":"gpt-6-luna","input":[{"type":"additional_tools","id":"at_1","role":"developer"},{"type":"message","role":"user","content":"hi"}]}`, "input[0].tools", "missing_required_parameter"},
+		{"additional_tools duplicate tool name", `{"model":"gpt-6-luna","input":[{"type":"additional_tools","id":"at_1","role":"developer","tools":[{"type":"function","name":"echo","parameters":{"type":"object"}},{"type":"function","name":"echo","parameters":{"type":"object"}}]},{"type":"message","role":"user","content":"hi"}]}`, "input[0].tools[1].name", "invalid_value"},
+		{"message item with tools", `{"model":"gpt-6-luna","input":[{"type":"message","role":"user","content":"hi","tools":[]}]}`, "input[0].tools", "invalid_value"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -288,6 +294,100 @@ func TestDecodeCreateRequestSupportsNamespaceToolsAndClientMetadata(t *testing.T
 	}
 }
 
+func TestDecodeCreateRequestSupportsCodexAdditionalToolsAndReasoningContext(t *testing.T) {
+	body := `{
+		"model": "gpt-6-luna",
+		"stream": true,
+		"store": false,
+		"tool_choice": "required",
+		"parallel_tool_calls": false,
+		"prompt_cache_key": "thinkpixel-wire-probe",
+		"include": ["reasoning.encrypted_content"],
+		"reasoning": {"effort": "medium", "context": "all_turns"},
+		"text": {"verbosity": "low"},
+		"client_metadata": {
+			"originator": "codex_cli_rs",
+			"session_id": "60000000-0000-4000-8000-000000000001",
+			"x-codex-turn-metadata": "{}"
+		},
+		"input": [
+			{
+				"type": "additional_tools",
+				"id": "at_wire_probe",
+				"role": "developer",
+				"tools": [{
+					"type": "namespace",
+					"name": "probe",
+					"description": "Synthetic tools for wire validation",
+					"tools": [
+						{
+							"type": "custom",
+							"name": "echo_text",
+							"description": "Accept the test word",
+							"format": {"type": "grammar", "syntax": "lark", "definition": "start: \"TPSMOKE\""}
+						},
+						{
+							"type": "function",
+							"name": "echo",
+							"description": "Accept a string",
+							"strict": false,
+							"parameters": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}
+						}
+					]
+				}]
+			},
+			{
+				"type": "additional_tools",
+				"id": "at_empty",
+				"role": "developer",
+				"tools": []
+			},
+			{
+				"type": "message",
+				"id": "msg_wire_probe",
+				"role": "user",
+				"content": [{"type": "input_text", "text": "Reply with exactly TPSMOKE."}]
+			}
+		]
+	}`
+	request, err := DecodeCreateRequest([]byte(body))
+	if err != nil {
+		t.Fatalf("DecodeCreateRequest failed: %v", err)
+	}
+	if request.Reasoning == nil || request.Reasoning.Context != "all_turns" {
+		t.Fatalf("reasoning.context lost: %#v", request.Reasoning)
+	}
+	if len(request.Input.Items) != 3 || request.Input.Items[0].Tools == nil || len(*request.Input.Items[0].Tools) != 1 {
+		t.Fatalf("additional_tools decode failed: %#v", request.Input.Items)
+	}
+	if request.Input.Items[1].Tools == nil || len(*request.Input.Items[1].Tools) != 0 {
+		t.Fatalf("empty additional_tools.tools must remain non-nil: %#v", request.Input.Items[1])
+	}
+	encoded, err := json.Marshal(request)
+	if err != nil {
+		t.Fatalf("marshal round-trip failed: %v", err)
+	}
+	var roundTrip map[string]any
+	if err := json.Unmarshal(encoded, &roundTrip); err != nil {
+		t.Fatalf("unmarshal round-trip failed: %v", err)
+	}
+	items := roundTrip["input"].([]any)
+	emptyItem := items[1].(map[string]any)
+	if _, hasTools := emptyItem["tools"]; !hasTools {
+		t.Fatalf("empty additional_tools.tools was omitted during marshal: %s", encoded)
+	}
+	msgItem := items[2].(map[string]any)
+	if _, hasTools := msgItem["tools"]; hasTools {
+		t.Fatalf("message item unexpectedly serialized tools: %s", encoded)
+	}
+
+	openAI, _ := ProviderCapabilities("openai")
+	openAICaps := ResolveModelCapabilities(openAI, true, true, true, true, false)
+	if err := ValidateCapabilities(*request, openAICaps); err != nil {
+		t.Fatalf("OpenAI capabilities should allow additional_tools + reasoning.context: %v", err)
+	}
+}
+
 func TestProviderCapabilityMatrix(t *testing.T) {
 	openAI, ok := ProviderCapabilities("openai")
 	if !ok || openAI.ResponsesTransport != SupportNative || openAI.ReasoningItems != SupportNative {
@@ -324,10 +424,13 @@ func TestProviderConformanceRejectsUnqualifiedWorkBeforeExecution(t *testing.T) 
 	}{
 		{"OpenAI model without streaming flag", "openai", `{"model":"test","input":"hello","stream":true}`, "stream", false},
 		{"OpenAI hosted web search", "openai", `{"model":"test","input":"hello","tools":[{"type":"web_search"}]}`, "tools[0]", true},
+		{"OpenAI hosted web search inside additional_tools", "openai", `{"model":"test","input":[{"type":"additional_tools","id":"at_1","role":"developer","tools":[{"type":"web_search"}]},{"type":"message","role":"user","content":"hi"}]}`, "input[0].tools[0]", true},
 		{"Vertex reasoning items", "vertexai", `{"model":"test","input":"hello","reasoning":{"effort":"medium"}}`, "reasoning", true},
 		{"Vertex namespace tools", "vertexai", `{"model":"test","input":"hello","tools":[{"type":"namespace","name":"mcp","description":"MCP","tools":[{"type":"function","name":"echo","parameters":{"type":"object"}}]}]}`, "tools[0]", true},
 		{"Vertex custom tools", "vertexai", `{"model":"test","input":"hello","tools":[{"type":"custom","name":"apply_patch","format":{"type":"text"}}]}`, "tools[0]", true},
+		{"Vertex additional_tools", "vertexai", `{"model":"test","input":[{"type":"additional_tools","id":"at_1","role":"developer","tools":[{"type":"function","name":"echo","parameters":{"type":"object"}}]},{"type":"message","role":"user","content":"hi"}]}`, "input[0].type", true},
 		{"Bedrock function tools", "bedrock", `{"model":"test","input":"hello","tools":[{"type":"function","name":"weather","parameters":{"type":"object"}}]}`, "tools[0]", true},
+		{"Bedrock additional_tools", "bedrock", `{"model":"test","input":[{"type":"additional_tools","id":"at_1","role":"developer","tools":[]},{"type":"message","role":"user","content":"hi"}]}`, "input[0].type", true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

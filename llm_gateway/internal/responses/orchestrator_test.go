@@ -298,6 +298,76 @@ func TestCreateNativeForwardsClientMetadataAndNamespaceTools(t *testing.T) {
 	}
 }
 
+func TestCreateNativeForwardsReasoningContextAndAdditionalTools(t *testing.T) {
+	store := &fakeStateStore{}
+	transport := &fakeNativeTransport{
+		body: []byte(`{"id":"resp_up_at","object":"response","created_at":1,"status":"completed","error":null,"incomplete_details":null,"model":"gpt-6-luna","previous_response_id":null,"reasoning":{"effort":"medium","context":"all_turns"},"output":[{"type":"message","id":"msg_up_1","role":"assistant","phase":"final_answer","status":"completed","content":[{"type":"output_text","text":"TPSMOKE"}]}],"tools":[],"tool_choice":"auto","parallel_tool_calls":false,"truncation":"disabled","usage":{"input_tokens":50,"input_tokens_details":{"cached_tokens":0},"output_tokens":4,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":54},"metadata":{},"store":false,"background":false,"max_output_tokens":null}`),
+	}
+	raw := `{
+		"model": "gpt-6-luna",
+		"store": false,
+		"parallel_tool_calls": false,
+		"reasoning": {"effort": "medium", "context": "all_turns"},
+		"input": [
+			{
+				"type": "additional_tools",
+				"id": "at_wire_probe",
+				"role": "developer",
+				"tools": [{
+					"type": "namespace",
+					"name": "probe",
+					"description": "Synthetic tools",
+					"tools": [{
+						"type": "function",
+						"name": "echo",
+						"description": "Echo text",
+						"strict": false,
+						"parameters": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}
+					}]
+				}]
+			},
+			{
+				"type": "message",
+				"id": "msg_wire_probe",
+				"role": "user",
+				"content": [{"type": "input_text", "text": "Reply with TPSMOKE."}]
+			}
+		]
+	}`
+	req, err := DecodeCreateRequest([]byte(raw))
+	if err != nil {
+		t.Fatalf("DecodeCreateRequest failed: %v", err)
+	}
+	res, _, err := (&Orchestrator{Store: store}).CreateNative(context.Background(), *req, CreateOptions{
+		Owner:         uuid.New(),
+		ProviderModel: "gpt-6-luna",
+		Transport:     transport,
+	})
+	if err != nil {
+		t.Fatalf("CreateNative failed: %v", err)
+	}
+	var sent map[string]any
+	if err := json.Unmarshal(transport.payload, &sent); err != nil {
+		t.Fatal(err)
+	}
+	reasoning, _ := sent["reasoning"].(map[string]any)
+	if reasoning["context"] != "all_turns" {
+		t.Fatalf("reasoning.context was not forwarded: %s", transport.payload)
+	}
+	items, _ := sent["input"].([]any)
+	if len(items) != 2 {
+		t.Fatalf("expected 2 input items forwarded, got %s", transport.payload)
+	}
+	atItem, _ := items[0].(map[string]any)
+	atTools, _ := atItem["tools"].([]any)
+	if atItem["type"] != "additional_tools" || atItem["role"] != "developer" || len(atTools) != 1 {
+		t.Fatalf("additional_tools item was not forwarded intact: %s", transport.payload)
+	}
+	if res.Reasoning == nil || res.Reasoning.Context != "all_turns" {
+		t.Fatalf("reasoning.context not preserved on response: %#v", res.Reasoning)
+	}
+}
+
 func containsJSONField(payload []byte, key string) bool {
 	var value map[string]any
 	_ = json.Unmarshal(payload, &value)

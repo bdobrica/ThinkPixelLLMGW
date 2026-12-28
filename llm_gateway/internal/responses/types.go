@@ -95,6 +95,7 @@ type StreamOptions struct {
 
 type ReasoningConfig struct {
 	Effort          string `json:"effort,omitempty"`
+	Context         string `json:"context,omitempty"`
 	Summary         string `json:"summary,omitempty"`
 	GenerateSummary string `json:"generate_summary,omitempty"`
 }
@@ -177,6 +178,7 @@ type InputItem struct {
 	Output    json.RawMessage `json:"output,omitempty"`
 	Summary   []SummaryPart   `json:"summary,omitempty"`
 	Encrypted string          `json:"encrypted_content,omitempty"`
+	Tools     *[]Tool         `json:"tools,omitempty"`
 }
 
 type InputContentPart struct {

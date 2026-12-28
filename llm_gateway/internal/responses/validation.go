@@ -110,6 +110,13 @@ func (r CreateRequest) Validate() error {
 	if r.PromptCacheRetention != "" && r.PromptCacheRetention != "in_memory" && r.PromptCacheRetention != "24h" {
 		return invalid("prompt_cache_retention", "invalid_value", "prompt_cache_retention must be in_memory or 24h")
 	}
+	if r.Reasoning != nil && r.Reasoning.Context != "" {
+		switch r.Reasoning.Context {
+		case "auto", "current_turn", "all_turns":
+		default:
+			return invalid("reasoning.context", "invalid_value", "reasoning.context must be auto, current_turn, or all_turns")
+		}
+	}
 	if len(r.Metadata) > maxMetadataEntries {
 		return invalid("metadata", "metadata_too_large", "metadata may contain at most %d entries", maxMetadataEntries)
 	}
@@ -140,10 +147,10 @@ func (r CreateRequest) Validate() error {
 			return err
 		}
 	}
-	if err := validateUniqueFunctionNames(r.Tools); err != nil {
+	if err := validateUniqueFunctionNames("tools", r.Tools); err != nil {
 		return err
 	}
-	if err := validateToolChoice(r.ToolChoice, r.Tools); err != nil {
+	if err := validateToolChoice(r.ToolChoice, collectDeclaredTools(r)); err != nil {
 		return err
 	}
 	for index, include := range r.Include {
@@ -156,6 +163,9 @@ func (r CreateRequest) Validate() error {
 
 func validateInputItem(index int, item InputItem) error {
 	param := fmt.Sprintf("input[%d]", index)
+	if item.Type != "additional_tools" && item.Tools != nil {
+		return invalid(param+".tools", "invalid_value", "tools is only valid on additional_tools items")
+	}
 	switch item.Type {
 	case "", "message":
 		if item.Role != "user" && item.Role != "assistant" && item.Role != "system" && item.Role != "developer" {
@@ -209,6 +219,24 @@ func validateInputItem(index int, item InputItem) error {
 		}
 	case "reasoning":
 		// Summary/encrypted content can both be omitted for provider-managed state.
+	case "additional_tools":
+		if item.Role == "" {
+			return invalid(param+".role", "missing_required_parameter", "additional_tools requires role=developer")
+		}
+		if item.Role != "developer" {
+			return invalid(param+".role", "invalid_value", "additional_tools role must be developer")
+		}
+		if item.Tools == nil {
+			return invalid(param+".tools", "missing_required_parameter", "additional_tools requires tools")
+		}
+		for toolIndex, tool := range *item.Tools {
+			if err := validateTool(fmt.Sprintf("%s.tools[%d]", param, toolIndex), tool, true); err != nil {
+				return err
+			}
+		}
+		if err := validateUniqueFunctionNames(param+".tools", *item.Tools); err != nil {
+			return err
+		}
 	default:
 		return invalid(param+".type", "unsupported_item_type", "unsupported input item type %q", item.Type)
 	}
@@ -404,14 +432,34 @@ type scopedToolName struct {
 	name      string
 }
 
-func validateUniqueFunctionNames(tools []Tool) error {
+func collectDeclaredTools(r CreateRequest) []Tool {
+	total := len(r.Tools)
+	for _, item := range r.Input.Items {
+		if item.Type == "additional_tools" && item.Tools != nil {
+			total += len(*item.Tools)
+		}
+	}
+	if total == len(r.Tools) {
+		return r.Tools
+	}
+	all := make([]Tool, 0, total)
+	all = append(all, r.Tools...)
+	for _, item := range r.Input.Items {
+		if item.Type == "additional_tools" && item.Tools != nil {
+			all = append(all, (*item.Tools)...)
+		}
+	}
+	return all
+}
+
+func validateUniqueFunctionNames(paramPrefix string, tools []Tool) error {
 	seen := make(map[scopedToolName]struct{}, len(tools))
 	for index, tool := range tools {
 		switch tool.Type {
 		case "function", "custom":
 			key := scopedToolName{name: tool.Name}
 			if _, exists := seen[key]; exists {
-				return invalid(fmt.Sprintf("tools[%d].name", index), "invalid_value", "function tool names must be unique")
+				return invalid(fmt.Sprintf("%s[%d].name", paramPrefix, index), "invalid_value", "function tool names must be unique")
 			}
 			seen[key] = struct{}{}
 		case "namespace":
@@ -421,7 +469,7 @@ func validateUniqueFunctionNames(tools []Tool) error {
 				}
 				key := scopedToolName{namespace: tool.Name, name: child.Name}
 				if _, exists := seen[key]; exists {
-					return invalid(fmt.Sprintf("tools[%d].tools[%d].name", index, childIndex), "invalid_value", "tool names must be unique within namespace %q", tool.Name)
+					return invalid(fmt.Sprintf("%s[%d].tools[%d].name", paramPrefix, index, childIndex), "invalid_value", "tool names must be unique within namespace %q", tool.Name)
 				}
 				seen[key] = struct{}{}
 			}

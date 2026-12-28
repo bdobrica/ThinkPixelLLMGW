@@ -463,6 +463,8 @@ func validateTranslatedRequestFeatures(request CreateRequest, providerType strin
 			return invalid(param+".type", "unsupported_item_type", "custom tool items are not supported for translated providers")
 		case "reasoning":
 			return invalid(param+".type", "unsupported_item_type", "reasoning input items are not supported for translated providers")
+		case "additional_tools":
+			return invalid(param+".type", "unsupported_item_type", "additional_tools items are not supported for translated providers")
 		}
 	}
 	return nil

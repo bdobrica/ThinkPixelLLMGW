@@ -461,6 +461,32 @@ func TestCreateTranslatedIgnoresClientMetadataAndRejectsNamespaceTools(t *testin
 	if !errors.As(err, &validationErr) || validationErr.Code != "unsupported_tool" {
 		t.Fatalf("expected unsupported_tool for namespace on translated route, got %v", err)
 	}
+
+	emptyTools := []Tool{}
+	_, _, err = (&Orchestrator{Store: store}).CreateTranslated(
+		context.Background(),
+		CreateRequest{
+			Model: "gemini",
+			Input: Input{
+				Set: true,
+				Items: []InputItem{
+					{Type: "additional_tools", ID: "at_1", Role: "developer", Tools: &emptyTools},
+					{Type: "message", Role: "user", Content: json.RawMessage(`"hi"`)},
+				},
+			},
+		},
+		CreateOptions{
+			Owner:               uuid.New(),
+			ProviderModel:       "google/gemini-2.5-pro",
+			ProviderType:        "vertexai",
+			Capabilities:        caps,
+			MaxContextTokens:    4096,
+			TranslatedTransport: transport,
+		},
+	)
+	if !errors.As(err, &validationErr) || validationErr.Code != "unsupported_item_type" {
+		t.Fatalf("expected unsupported_item_type for additional_tools on translated route, got %v", err)
+	}
 }
 
 func parseWrittenSSEFrames(t *testing.T, raw []byte) []StreamEvent {
