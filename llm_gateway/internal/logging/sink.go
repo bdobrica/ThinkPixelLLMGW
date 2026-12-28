@@ -24,6 +24,12 @@ type batchWriter interface {
 	WriteBatch(ctx context.Context, records []*LogRecord) (string, error)
 }
 
+type flushLocker interface {
+	AcquireFlushLock(ctx context.Context, ttl time.Duration) (release func(context.Context) error, acquired bool, err error)
+}
+
+const s3FlushLockTTL = 60 * time.Second
+
 // LogRecord is the structure that will be logged to S3 via in-memory buffering.
 type LogRecord struct {
 	Timestamp  time.Time         `json:"timestamp"`
@@ -189,6 +195,24 @@ func (s *S3Sink) run(ctx context.Context) {
 
 // flush writes a batch of records from Redis buffer to S3
 func (s *S3Sink) flush(ctx context.Context) {
+	if locker, ok := s.buffer.(flushLocker); ok {
+		release, acquired, err := locker.AcquireFlushLock(ctx, s3FlushLockTTL)
+		if err != nil {
+			s.logger.Error("Failed to acquire S3 flush lock", "error", err)
+			return
+		}
+		if !acquired {
+			return
+		}
+		defer func() {
+			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if relErr := release(releaseCtx); relErr != nil {
+				s.logger.Warn("Failed to release S3 flush lock", "error", relErr)
+			}
+		}()
+	}
+
 	// Peek up to flushSize items from Redis. Only dequeue after successful write.
 	records, err := s.buffer.Peek(ctx, s.flushSize)
 	if err != nil {
@@ -222,6 +246,25 @@ func (s *S3Sink) flush(ctx context.Context) {
 
 // flushAll drains the entire Redis buffer and writes to S3
 func (s *S3Sink) flushAll(ctx context.Context) {
+	if locker, ok := s.buffer.(flushLocker); ok {
+		release, acquired, err := locker.AcquireFlushLock(ctx, s3FlushLockTTL)
+		if err != nil {
+			s.logger.Error("Failed to acquire S3 flush lock on shutdown", "error", err)
+			return
+		}
+		if !acquired {
+			s.logger.Info("Skipping S3 shutdown flush; another pod holds the flush lock")
+			return
+		}
+		defer func() {
+			releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if relErr := release(releaseCtx); relErr != nil {
+				s.logger.Warn("Failed to release S3 flush lock", "error", relErr)
+			}
+		}()
+	}
+
 	totalFlushed := 0
 	for {
 		records, err := s.buffer.Peek(ctx, s.flushSize)

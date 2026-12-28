@@ -3,8 +3,13 @@ package logging
 import (
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
 
 	"llm_gateway/internal/utils"
 )
@@ -190,6 +195,79 @@ func TestS3SinkFlushAll_StopsOnWriteFailureWithoutDropping(t *testing.T) {
 
 func sinkLoggerForTest() *utils.Logger {
 	return utils.NewLogger("s3-sink-test", utils.Error)
+}
+
+type recordingBatchWriter struct {
+	mu      sync.Mutex
+	seenIDs []string
+	delay   time.Duration
+}
+
+func (w *recordingBatchWriter) WriteBatch(_ context.Context, records []*LogRecord) (string, error) {
+	if w.delay > 0 {
+		time.Sleep(w.delay)
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, rec := range records {
+		w.seenIDs = append(w.seenIDs, rec.RequestID)
+	}
+	return "logs/batch.jsonl.gz", nil
+}
+
+func TestS3SinkFlush_SerializesConcurrentPodsWithRedisLock(t *testing.T) {
+	mr, err := miniredis.Run()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mr.Close()
+	client := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer client.Close()
+
+	buf := NewRedisBuffer(client, RedisBufferConfig{QueueKey: "gateway:logs", MaxSize: 100, BatchSize: 10})
+	for i := 0; i < 6; i++ {
+		if err := buf.Enqueue(context.Background(), &LogRecord{RequestID: fmt.Sprintf("req-%d", i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writer := &recordingBatchWriter{delay: 30 * time.Millisecond}
+	sink1 := &S3Sink{buffer: buf, writer: writer, flushSize: 3, logger: sinkLoggerForTest()}
+	sink2 := &S3Sink{buffer: buf, writer: writer, flushSize: 3, logger: sinkLoggerForTest()}
+
+	// Run two concurrent flushes (simulating two pods sharing gateway:logs).
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		sink1.flush(context.Background())
+	}()
+	go func() {
+		defer wg.Done()
+		sink2.flush(context.Background())
+	}()
+	wg.Wait()
+
+	// Drain remaining batch after lock release.
+	sink2.flush(context.Background())
+
+	size, err := buf.Size(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if size != 0 {
+		t.Fatalf("remaining buffer size = %d, want 0", size)
+	}
+	if len(writer.seenIDs) != 6 {
+		t.Fatalf("written records = %d (%v), want 6 unique records without duplicates or loss", len(writer.seenIDs), writer.seenIDs)
+	}
+	seen := make(map[string]bool, 6)
+	for _, id := range writer.seenIDs {
+		if seen[id] {
+			t.Fatalf("duplicate record written across pods: %s", id)
+		}
+		seen[id] = true
+	}
 }
 
 // Note: Full integration tests for S3Sink require AWS credentials and actual S3 bucket

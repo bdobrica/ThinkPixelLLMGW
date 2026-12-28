@@ -2,12 +2,21 @@ package logging
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 )
+
+var releaseFlushLockScript = redis.NewScript(`
+	if redis.call('GET', KEYS[1]) == ARGV[1] then
+		return redis.call('DEL', KEYS[1])
+	end
+	return 0
+`)
 
 // RedisBuffer implements a Redis-backed buffer for log records
 type RedisBuffer struct {
@@ -231,6 +240,34 @@ type BufferStats struct {
 	QueueSize int64
 	MaxSize   int64
 	BatchSize int
+}
+
+// AcquireFlushLock takes a short-lived distributed lock on this Redis log queue
+// so multiple gateway pods cannot concurrently peek, duplicate, and drop
+// un-flushed log records.
+func (rb *RedisBuffer) AcquireFlushLock(ctx context.Context, ttl time.Duration) (func(context.Context) error, bool, error) {
+	if ttl <= 0 {
+		ttl = 60 * time.Second
+	}
+	tokenBytes := make([]byte, 16)
+	if _, err := rand.Read(tokenBytes); err != nil {
+		return nil, false, fmt.Errorf("failed to generate flush lock token: %w", err)
+	}
+	token := hex.EncodeToString(tokenBytes)
+	lockKey := rb.queueKey + ":flush_lock"
+
+	acquired, err := rb.client.SetNX(ctx, lockKey, token, ttl).Result()
+	if err != nil {
+		return nil, false, fmt.Errorf("failed to acquire flush lock: %w", err)
+	}
+	if !acquired {
+		return nil, false, nil
+	}
+
+	release := func(releaseCtx context.Context) error {
+		return releaseFlushLockScript.Run(releaseCtx, rb.client, []string{lockKey}, token).Err()
+	}
+	return release, true, nil
 }
 
 // GetStats returns current buffer statistics
