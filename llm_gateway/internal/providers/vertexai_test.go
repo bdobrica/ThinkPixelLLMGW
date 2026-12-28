@@ -192,3 +192,51 @@ func newTestVertexProvider(t *testing.T, baseURL string, extra map[string]any) *
 	}
 	return provider.(*VertexAIProvider)
 }
+
+func TestVertexAIStreamingNotCutOffByRequestTimeout(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n")
+		flusher.Flush()
+		time.Sleep(120 * time.Millisecond)
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		flusher.Flush()
+	}))
+	defer upstream.Close()
+
+	provider := newTestVertexProvider(t, upstream.URL, map[string]any{"request_timeout": "60ms"})
+	resp, err := provider.Chat(context.Background(), ChatRequest{
+		Model:   "google/gemini-2.5-flash",
+		Stream:  true,
+		Payload: map[string]any{"stream": true},
+	})
+	if err != nil {
+		t.Fatalf("Vertex stream failed: %v", err)
+	}
+	defer resp.Stream.Close()
+	body, err := io.ReadAll(resp.Stream)
+	if err != nil {
+		t.Fatalf("reading long Vertex stream failed: %v", err)
+	}
+	if !strings.Contains(string(body), "[DONE]") {
+		t.Fatalf("expected full stream body, got %q", string(body))
+	}
+
+	stalled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(150 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer stalled.Close()
+
+	stalledProvider := newTestVertexProvider(t, stalled.URL, map[string]any{"request_timeout": "40ms"})
+	_, err = stalledProvider.Chat(context.Background(), ChatRequest{
+		Model:   "google/gemini-2.5-flash",
+		Stream:  true,
+		Payload: map[string]any{"stream": true},
+	})
+	if err == nil || !strings.Contains(err.Error(), "timeout awaiting response headers") {
+		t.Fatalf("expected response header timeout, got %v", err)
+	}
+}

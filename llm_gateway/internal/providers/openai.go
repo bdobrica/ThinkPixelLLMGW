@@ -55,11 +55,12 @@ func parseProviderTimeout(cfg map[string]any) time.Duration {
 
 // OpenAIProvider implements the Provider interface for OpenAI
 type OpenAIProvider struct {
-	id      string
-	name    string
-	auth    Authenticator
-	client  *http.Client
-	baseURL string
+	id           string
+	name         string
+	auth         Authenticator
+	client       *http.Client
+	streamClient *http.Client
+	baseURL      string
 }
 
 // NewOpenAIProvider creates a new OpenAI provider instance
@@ -80,22 +81,31 @@ func NewOpenAIProvider(config ProviderConfig) (Provider, error) {
 	auth := NewSimpleAPIKeyAuth(apiKey, "Authorization", "Bearer ")
 	requestTimeout := parseProviderTimeout(config.Config)
 
-	// Create HTTP client with timeout
+	// Create HTTP clients sharing one transport. Non-streaming requests enforce
+	// a total request timeout; streaming requests bound time-to-headers via
+	// ResponseHeaderTimeout so long SSE/reasoning streams are not cut off
+	// mid-stream once headers arrive.
+	transport := &http.Transport{
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   10,
+		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: requestTimeout,
+	}
 	client := &http.Client{
-		Timeout: requestTimeout,
-		Transport: &http.Transport{
-			MaxIdleConns:        100,
-			MaxIdleConnsPerHost: 10,
-			IdleConnTimeout:     90 * time.Second,
-		},
+		Timeout:   requestTimeout,
+		Transport: transport,
+	}
+	streamClient := &http.Client{
+		Transport: transport,
 	}
 
 	return &OpenAIProvider{
-		id:      config.ID,
-		name:    config.Name,
-		auth:    auth,
-		client:  client,
-		baseURL: baseURL,
+		id:           config.ID,
+		name:         config.Name,
+		auth:         auth,
+		client:       client,
+		streamClient: streamClient,
+		baseURL:      baseURL,
 	}, nil
 }
 
@@ -157,7 +167,11 @@ func (p *OpenAIProvider) Chat(ctx context.Context, req ChatRequest) (*ChatRespon
 	}
 
 	// Send request
-	resp, err := p.client.Do(httpReq)
+	httpClient := p.client
+	if isStream && p.streamClient != nil {
+		httpClient = p.streamClient
+	}
+	resp, err := httpClient.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("request failed: %w", err)
 	}
@@ -232,7 +246,11 @@ func (p *OpenAIProvider) CreateResponse(ctx context.Context, req ResponsesReques
 	if err := authCtx.ApplyToRequest(ctx, httpReq); err != nil {
 		return nil, fmt.Errorf("failed to apply auth: %w", err)
 	}
-	resp, err := p.client.Do(httpReq)
+	httpClient := p.client
+	if req.Stream && p.streamClient != nil {
+		httpClient = p.streamClient
+	}
+	resp, err := httpClient.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("Responses request failed: %w", err)
 	}

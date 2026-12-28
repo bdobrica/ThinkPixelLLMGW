@@ -25,6 +25,7 @@ type VertexAIProvider struct {
 	projectID     string
 	location      string
 	client        *http.Client
+	streamClient  *http.Client
 	baseURL       string
 	validationURL string
 }
@@ -57,8 +58,20 @@ func NewVertexAIProvider(config ProviderConfig) (Provider, error) {
 		validationURL = configured
 	}
 
-	client := oauth2.NewClient(context.Background(), oauth2.ReuseTokenSource(nil, tokenSource))
-	client.Timeout = parseProviderTimeout(config.Config)
+	requestTimeout := parseProviderTimeout(config.Config)
+	baseTransport := http.DefaultTransport.(*http.Transport).Clone()
+	baseTransport.ResponseHeaderTimeout = requestTimeout
+	oauthTransport := &oauth2.Transport{
+		Source: oauth2.ReuseTokenSource(nil, tokenSource),
+		Base:   baseTransport,
+	}
+	client := &http.Client{
+		Timeout:   requestTimeout,
+		Transport: oauthTransport,
+	}
+	streamClient := &http.Client{
+		Transport: oauthTransport,
+	}
 
 	return &VertexAIProvider{
 		id:            config.ID,
@@ -66,6 +79,7 @@ func NewVertexAIProvider(config ProviderConfig) (Provider, error) {
 		projectID:     projectID,
 		location:      location,
 		client:        client,
+		streamClient:  streamClient,
 		baseURL:       baseURL,
 		validationURL: validationURL,
 	}, nil
@@ -129,7 +143,11 @@ func (p *VertexAIProvider) Chat(ctx context.Context, req ChatRequest) (*ChatResp
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 
-	resp, err := p.client.Do(httpReq)
+	httpClient := p.client
+	if isStream && p.streamClient != nil {
+		httpClient = p.streamClient
+	}
+	resp, err := httpClient.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("Vertex AI request failed: %w", err)
 	}

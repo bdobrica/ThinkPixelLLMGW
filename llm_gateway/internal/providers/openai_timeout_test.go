@@ -199,3 +199,93 @@ func TestNewOpenAIProvider_IgnoresInvalidRequestTimeout(t *testing.T) {
 		t.Fatalf("expected default timeout %v, got %v", openAITimeout, op.client.Timeout)
 	}
 }
+
+func TestOpenAIProviderStreamingNotCutOffByRequestTimeout(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		flusher := w.(http.Flusher)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: {\"chunk\":1}\n\n"))
+		flusher.Flush()
+		time.Sleep(120 * time.Millisecond)
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		flusher.Flush()
+	}))
+	defer upstream.Close()
+
+	providerVal, err := NewOpenAIProvider(ProviderConfig{
+		ID:          "openai-stream-timeout",
+		Name:        "OpenAI Stream",
+		Type:        "openai",
+		Credentials: map[string]string{"api_key": "test-key"},
+		Config:      map[string]any{"base_url": upstream.URL, "request_timeout": "60ms"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	op := providerVal.(*OpenAIProvider)
+
+	t.Run("chat_stream_exceeds_request_timeout", func(t *testing.T) {
+		resp, err := op.Chat(context.Background(), ChatRequest{
+			Model:   "gpt-4o",
+			Stream:  true,
+			Payload: map[string]any{"model": "gpt-4o", "stream": true},
+		})
+		if err != nil {
+			t.Fatalf("Chat stream failed: %v", err)
+		}
+		defer resp.Stream.Close()
+		body, err := io.ReadAll(resp.Stream)
+		if err != nil {
+			t.Fatalf("reading long stream failed: %v", err)
+		}
+		if !strings.Contains(string(body), "[DONE]") {
+			t.Fatalf("expected full stream body, got %q", string(body))
+		}
+	})
+
+	t.Run("responses_stream_exceeds_request_timeout", func(t *testing.T) {
+		resp, err := op.CreateResponse(context.Background(), ResponsesRequest{
+			Payload: []byte(`{"model":"gpt-4o","input":"hi","stream":true}`),
+			Stream:  true,
+		})
+		if err != nil {
+			t.Fatalf("CreateResponse stream failed: %v", err)
+		}
+		defer resp.Stream.Close()
+		body, err := io.ReadAll(resp.Stream)
+		if err != nil {
+			t.Fatalf("reading long Responses stream failed: %v", err)
+		}
+		if !strings.Contains(string(body), "[DONE]") {
+			t.Fatalf("expected full stream body, got %q", string(body))
+		}
+	})
+
+	t.Run("stream_still_times_out_stalled_headers", func(t *testing.T) {
+		stalled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(150 * time.Millisecond)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer stalled.Close()
+
+		stalledProvider, err := NewOpenAIProvider(ProviderConfig{
+			ID:          "openai-stalled-headers",
+			Name:        "OpenAI Stalled",
+			Type:        "openai",
+			Credentials: map[string]string{"api_key": "test-key"},
+			Config:      map[string]any{"base_url": stalled.URL, "request_timeout": "40ms"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = stalledProvider.Chat(context.Background(), ChatRequest{
+			Model:   "gpt-4o",
+			Stream:  true,
+			Payload: map[string]any{"model": "gpt-4o", "stream": true},
+		})
+		if err == nil || !strings.Contains(err.Error(), "timeout awaiting response headers") {
+			t.Fatalf("expected response header timeout, got %v", err)
+		}
+	})
+}
