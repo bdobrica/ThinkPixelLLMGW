@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -12,7 +13,10 @@ import (
 	"llm_gateway/internal/models"
 	"llm_gateway/internal/providers"
 	"llm_gateway/internal/storage"
+	"llm_gateway/internal/utils"
 )
+
+var adminAliasesLogger = utils.NewLogger("admin-aliases-handler", utils.Info)
 
 // AdminAliasesHandler handles model alias management endpoints
 type AdminAliasesHandler struct {
@@ -145,8 +149,7 @@ func (h *AdminAliasesHandler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Validate that the model belongs to the provider or is compatible
-	// ProviderID in Model is stored as string, so convert UUID to string for comparison
-	if targetModel.ProviderID != providerID.String() {
+	if !providers.MatchesModelProvider(provider.ID.String(), provider.ProviderType, targetModel.ProviderID) {
 		http.Error(w, "Target model does not belong to the specified provider", http.StatusBadRequest)
 		return
 	}
@@ -181,13 +184,14 @@ func (h *AdminAliasesHandler) Create(w http.ResponseWriter, r *http.Request) {
 	if len(req.Tags) > 0 {
 		for key, value := range req.Tags {
 			if err := aliasRepo.SetTag(ctx, alias.ID, key, value); err != nil {
-				// Log the error but don't fail the creation
 				http.Error(w, fmt.Sprintf("Failed to set tag: %v", err), http.StatusInternalServerError)
 				return
 			}
 		}
 		alias.Tags = req.Tags
 	}
+
+	h.reloadRegistry(ctx)
 
 	// Return the created alias
 	response := h.toAliasResponse(alias)
@@ -360,6 +364,11 @@ func (h *AdminAliasesHandler) Update(w http.ResponseWriter, r *http.Request) {
 		alias.Alias = *req.AliasName
 	}
 
+	var (
+		targetModel *models.Model
+		provider    *models.Provider
+	)
+
 	if req.TargetModelID != nil {
 		targetModelID, err := uuid.Parse(*req.TargetModelID)
 		if err != nil {
@@ -369,20 +378,13 @@ func (h *AdminAliasesHandler) Update(w http.ResponseWriter, r *http.Request) {
 
 		// Validate that the target model exists
 		modelRepo := storage.NewModelRepository(h.db)
-		targetModel, err := modelRepo.GetByID(ctx, targetModelID)
+		targetModel, err = modelRepo.GetByID(ctx, targetModelID)
 		if err != nil {
 			if err == storage.ErrModelNotFound {
 				http.Error(w, "Target model not found", http.StatusNotFound)
 				return
 			}
 			http.Error(w, fmt.Sprintf("Failed to validate target model: %v", err), http.StatusInternalServerError)
-			return
-		}
-
-		// Ensure model belongs to the same provider (or update provider too)
-		// ProviderID in Model is stored as string, so convert UUID to string for comparison
-		if req.ProviderID == nil && targetModel.ProviderID != alias.ProviderID.String() {
-			http.Error(w, "Target model does not belong to current provider. Please specify provider_id", http.StatusBadRequest)
 			return
 		}
 
@@ -398,7 +400,7 @@ func (h *AdminAliasesHandler) Update(w http.ResponseWriter, r *http.Request) {
 
 		// Validate that the provider exists and is enabled
 		providerRepo := storage.NewProviderRepository(h.db)
-		provider, err := providerRepo.GetByID(ctx, providerID)
+		provider, err = providerRepo.GetByID(ctx, providerID)
 		if err != nil {
 			if err == storage.ErrProviderNotFound {
 				http.Error(w, "Provider not found", http.StatusNotFound)
@@ -416,6 +418,41 @@ func (h *AdminAliasesHandler) Update(w http.ResponseWriter, r *http.Request) {
 		alias.ProviderID = providerID
 	}
 
+	if req.TargetModelID != nil || req.ProviderID != nil {
+		if targetModel == nil {
+			modelRepo := storage.NewModelRepository(h.db)
+			targetModel, err = modelRepo.GetByID(ctx, alias.TargetModelID)
+			if err != nil {
+				if err == storage.ErrModelNotFound {
+					http.Error(w, "Target model not found", http.StatusNotFound)
+					return
+				}
+				http.Error(w, fmt.Sprintf("Failed to validate target model: %v", err), http.StatusInternalServerError)
+				return
+			}
+		}
+		if provider == nil {
+			providerRepo := storage.NewProviderRepository(h.db)
+			provider, err = providerRepo.GetByID(ctx, alias.ProviderID)
+			if err != nil {
+				if err == storage.ErrProviderNotFound {
+					http.Error(w, "Provider not found", http.StatusNotFound)
+					return
+				}
+				http.Error(w, fmt.Sprintf("Failed to validate provider: %v", err), http.StatusInternalServerError)
+				return
+			}
+		}
+		if !providers.MatchesModelProvider(provider.ID.String(), provider.ProviderType, targetModel.ProviderID) {
+			if req.ProviderID == nil {
+				http.Error(w, "Target model does not belong to current provider. Please specify provider_id", http.StatusBadRequest)
+				return
+			}
+			http.Error(w, "Target model does not belong to the specified provider", http.StatusBadRequest)
+			return
+		}
+	}
+
 	if req.CustomConfig != nil {
 		alias.CustomConfig = models.JSONB(req.CustomConfig)
 	}
@@ -430,22 +467,16 @@ func (h *AdminAliasesHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Update tags if provided
+	// Update tags if provided (replacing existing tags, including deleting removed keys)
 	if req.Tags != nil {
-		// Clear all existing tags and set new ones
-		// Note: We could implement a more sophisticated merge strategy if needed
-		for key, value := range req.Tags {
-			if err := aliasRepo.SetTag(ctx, alias.ID, key, value); err != nil {
-				http.Error(w, fmt.Sprintf("Failed to set tag: %v", err), http.StatusInternalServerError)
-				return
-			}
+		if err := aliasRepo.ReplaceTags(ctx, alias.ID, req.Tags); err != nil {
+			http.Error(w, fmt.Sprintf("Failed to update tags: %v", err), http.StatusInternalServerError)
+			return
 		}
 		alias.Tags = req.Tags
 	}
 
-	// Reload the provider registry to pick up alias changes
-	// Note: This is async and errors are logged internally
-	go h.registry.Reload(ctx)
+	h.reloadRegistry(ctx)
 
 	// Return updated alias
 	response := h.toAliasResponse(alias)
@@ -497,11 +528,18 @@ func (h *AdminAliasesHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Reload the provider registry to pick up alias changes
-	// Note: This is async and errors are logged internally
-	go h.registry.Reload(ctx)
+	h.reloadRegistry(ctx)
 
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *AdminAliasesHandler) reloadRegistry(ctx context.Context) {
+	if h.registry == nil {
+		return
+	}
+	if err := h.registry.Reload(ctx); err != nil {
+		adminAliasesLogger.Warn("failed to reload provider registry after alias change", "error", err)
+	}
 }
 
 // toAliasResponse converts a models.ModelAlias to AliasResponse

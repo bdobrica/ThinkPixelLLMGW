@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 
 	"github.com/google/uuid"
 
@@ -396,6 +397,43 @@ func (r *ModelAliasRepository) DeleteTag(ctx context.Context, aliasID uuid.UUID,
 	_, err := r.db.conn.ExecContext(ctx, query, aliasID, key)
 	if err != nil {
 		return fmt.Errorf("failed to delete tag: %w", err)
+	}
+
+	return nil
+}
+
+// ReplaceTags atomically replaces all tags for a model alias.
+func (r *ModelAliasRepository) ReplaceTags(ctx context.Context, aliasID uuid.UUID, tags map[string]string) error {
+	tx, err := r.db.conn.BeginTxx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("failed to begin tag replacement transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.ExecContext(ctx, "DELETE FROM model_alias_tags WHERE model_alias_id = $1", aliasID); err != nil {
+		return fmt.Errorf("failed to clear existing tags: %w", err)
+	}
+
+	if len(tags) > 0 {
+		keys := make([]string, 0, len(tags))
+		for key := range tags {
+			keys = append(keys, key)
+		}
+		slices.Sort(keys)
+
+		insertQuery := `
+			INSERT INTO model_alias_tags (model_alias_id, key, value)
+			VALUES ($1, $2, $3)
+		`
+		for _, key := range keys {
+			if _, err := tx.ExecContext(ctx, insertQuery, aliasID, key, tags[key]); err != nil {
+				return fmt.Errorf("failed to set tag %q: %w", key, err)
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit tag replacement: %w", err)
 	}
 
 	return nil
