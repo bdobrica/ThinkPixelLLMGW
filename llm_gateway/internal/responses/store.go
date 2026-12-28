@@ -160,9 +160,81 @@ func (s *Store) Create(ctx context.Context, input CreateRecord, items []Item) er
 	return nil
 }
 
+type recordRow struct {
+	ID                    string     `db:"id"`
+	APIKeyID              uuid.UUID  `db:"api_key_id"`
+	PreviousResponseID    *string    `db:"previous_response_id"`
+	Status                Status     `db:"status"`
+	Stored                bool       `db:"stored"`
+	Model                 string     `db:"model"`
+	Request               []byte     `db:"request"`
+	Usage                 []byte     `db:"usage"`
+	Error                 []byte     `db:"error"`
+	IncompleteDetails     []byte     `db:"incomplete_details"`
+	ProviderCorrelationID *string    `db:"provider_correlation_id"`
+	ExpiresAt             time.Time  `db:"expires_at"`
+	CreatedAt             time.Time  `db:"created_at"`
+	StartedAt             *time.Time `db:"started_at"`
+	CompletedAt           *time.Time `db:"completed_at"`
+	UpdatedAt             time.Time  `db:"updated_at"`
+}
+
+func (r recordRow) toRecord() Record {
+	return Record{
+		ID:                    r.ID,
+		APIKeyID:              r.APIKeyID,
+		PreviousResponseID:    r.PreviousResponseID,
+		Status:                r.Status,
+		Stored:                r.Stored,
+		Model:                 r.Model,
+		Request:               json.RawMessage(r.Request),
+		Usage:                 json.RawMessage(r.Usage),
+		Error:                 json.RawMessage(r.Error),
+		IncompleteDetails:     json.RawMessage(r.IncompleteDetails),
+		ProviderCorrelationID: r.ProviderCorrelationID,
+		ExpiresAt:             r.ExpiresAt,
+		CreatedAt:             r.CreatedAt,
+		StartedAt:             r.StartedAt,
+		CompletedAt:           r.CompletedAt,
+		UpdatedAt:             r.UpdatedAt,
+	}
+}
+
+type itemRow struct {
+	ResponseID       string         `db:"response_id"`
+	Ordinal          int            `db:"ordinal"`
+	Direction        string         `db:"direction"`
+	ItemID           string         `db:"item_id"`
+	ItemType         string         `db:"item_type"`
+	Status           sql.NullString `db:"status"`
+	CallID           *string        `db:"call_id"`
+	TokenCount       int            `db:"token_count"`
+	Payload          []byte         `db:"payload"`
+	EncryptedPayload *string        `db:"encrypted_payload"`
+	CreatedAt        time.Time      `db:"created_at"`
+	UpdatedAt        time.Time      `db:"updated_at"`
+}
+
+func (r itemRow) toItem() Item {
+	return Item{
+		ResponseID:       r.ResponseID,
+		Ordinal:          r.Ordinal,
+		Direction:        r.Direction,
+		ItemID:           r.ItemID,
+		ItemType:         r.ItemType,
+		Status:           r.Status.String,
+		CallID:           r.CallID,
+		TokenCount:       r.TokenCount,
+		Payload:          json.RawMessage(r.Payload),
+		EncryptedPayload: r.EncryptedPayload,
+		CreatedAt:        r.CreatedAt,
+		UpdatedAt:        r.UpdatedAt,
+	}
+}
+
 func (s *Store) Get(ctx context.Context, owner uuid.UUID, id string) (*Record, error) {
-	var result Record
-	err := s.db.GetContext(ctx, &result, `SELECT id, api_key_id, previous_response_id, status, stored, model,
+	var row recordRow
+	err := s.db.GetContext(ctx, &row, `SELECT id, api_key_id, previous_response_id, status, stored, model,
 		request, usage, error, incomplete_details, provider_correlation_id, expires_at, created_at, started_at, completed_at, updated_at
 		FROM responses WHERE id=$1 AND api_key_id=$2 AND stored=true AND deleted_at IS NULL AND expires_at > $3`, id, owner, s.now().UTC())
 	if err != nil {
@@ -171,18 +243,23 @@ func (s *Store) Get(ctx context.Context, owner uuid.UUID, id string) (*Record, e
 		}
 		return nil, fmt.Errorf("retrieve response: %w", err)
 	}
+	result := row.toRecord()
 	return &result, nil
 }
 
 func (s *Store) GetItems(ctx context.Context, owner uuid.UUID, id string) ([]Item, error) {
-	var items []Item
-	err := s.db.SelectContext(ctx, &items, `SELECT i.response_id, i.ordinal, i.direction, i.item_id, i.item_type, i.status,
+	var rows []itemRow
+	err := s.db.SelectContext(ctx, &rows, `SELECT i.response_id, i.ordinal, i.direction, i.item_id, i.item_type, i.status,
 		i.call_id, i.token_count, i.payload, i.encrypted_payload, i.created_at, i.updated_at
 		FROM response_items i JOIN responses r ON r.id=i.response_id
 		WHERE r.id=$1 AND r.api_key_id=$2 AND r.stored=true AND r.deleted_at IS NULL AND r.expires_at>$3
 		ORDER BY CASE i.direction WHEN 'input' THEN 0 ELSE 1 END, i.ordinal`, id, owner, s.now().UTC())
 	if err != nil {
 		return nil, fmt.Errorf("retrieve response items: %w", err)
+	}
+	items := make([]Item, len(rows))
+	for i := range rows {
+		items[i] = rows[i].toItem()
 	}
 	return items, nil
 }
@@ -320,11 +397,14 @@ func (s *Store) LoadChain(ctx context.Context, owner uuid.UUID, id string) ([]Re
 	defer rows.Close()
 	var records []Record
 	for rows.Next() {
-		var record Record
-		if err := rows.StructScan(&record); err != nil {
+		var row recordRow
+		if err := rows.StructScan(&row); err != nil {
 			return nil, nil, err
 		}
-		records = append(records, record)
+		records = append(records, row.toRecord())
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
 	}
 	if len(records) == 0 {
 		return nil, nil, ErrNotFound
@@ -336,12 +416,16 @@ func (s *Store) LoadChain(ctx context.Context, owner uuid.UUID, id string) ([]Re
 	for i := range records {
 		ids[i] = records[i].ID
 	}
-	var items []Item
-	err = s.db.SelectContext(ctx, &items, `SELECT response_id, ordinal, direction, item_id, item_type, status, call_id, token_count,
+	var itemRows []itemRow
+	err = s.db.SelectContext(ctx, &itemRows, `SELECT response_id, ordinal, direction, item_id, item_type, status, call_id, token_count,
 		payload, encrypted_payload, created_at, updated_at FROM response_items WHERE response_id=ANY($1)
 		ORDER BY array_position($1::text[],response_id), CASE direction WHEN 'input' THEN 0 ELSE 1 END, ordinal`, pq.Array(ids))
 	if err != nil {
 		return nil, nil, err
+	}
+	items := make([]Item, len(itemRows))
+	for i := range itemRows {
+		items[i] = itemRows[i].toItem()
 	}
 	total, tokens := 0, 0
 	for i := range items {

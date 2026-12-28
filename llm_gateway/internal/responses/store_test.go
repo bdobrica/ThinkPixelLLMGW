@@ -113,3 +113,57 @@ func TestStoreCompleteIsIdempotentForSameTerminalStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestStoreGetAndLoadChainScanNullableJSONColumns(t *testing.T) {
+	store, mock := testStore(t)
+	owner := uuid.New()
+	id := "resp_nullable"
+	now := store.now()
+	cols := []string{
+		"id", "api_key_id", "previous_response_id", "status", "stored", "model",
+		"request", "usage", "error", "incomplete_details", "provider_correlation_id",
+		"expires_at", "created_at", "started_at", "completed_at", "updated_at",
+	}
+
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, api_key_id, previous_response_id, status, stored, model,")).
+		WithArgs(id, owner, now).
+		WillReturnRows(sqlmock.NewRows(cols).AddRow(
+			id, owner, nil, StatusCompleted, true, "gpt-4o-mini",
+			[]byte(`{"model":"gpt-4o-mini"}`), []byte(`{"total_tokens":10}`), nil, nil, nil,
+			now.Add(time.Hour), now, now, now, now,
+		))
+
+	rec, err := store.Get(context.Background(), owner, id)
+	if err != nil {
+		t.Fatalf("Get with NULL JSONB columns failed: %v", err)
+	}
+	if rec.ID != id || string(rec.Usage) != `{"total_tokens":10}` || len(rec.Error) != 0 || len(rec.IncompleteDetails) != 0 {
+		t.Fatalf("unexpected record: %#v", rec)
+	}
+
+	mock.ExpectQuery("WITH RECURSIVE chain AS").
+		WithArgs(id, owner, now, store.cfg.MaxChainDepth+1).
+		WillReturnRows(sqlmock.NewRows(cols).AddRow(
+			id, owner, nil, StatusCompleted, true, "gpt-4o-mini",
+			[]byte(`{"model":"gpt-4o-mini"}`), nil, nil, nil, nil,
+			now.Add(time.Hour), now, nil, nil, now,
+		))
+	mock.ExpectQuery("FROM response_items WHERE response_id=ANY").
+		WillReturnRows(sqlmock.NewRows([]string{
+			"response_id", "ordinal", "direction", "item_id", "item_type", "status",
+			"call_id", "token_count", "payload", "encrypted_payload", "created_at", "updated_at",
+		}).AddRow(
+			id, 0, "input", "item_1", "message", nil, nil, 5, []byte(`{"type":"message"}`), nil, now, now,
+		))
+
+	records, items, err := store.LoadChain(context.Background(), owner, id)
+	if err != nil {
+		t.Fatalf("LoadChain with NULL columns failed: %v", err)
+	}
+	if len(records) != 1 || len(items) != 1 || items[0].Status != "" {
+		t.Fatalf("unexpected chain result: records=%#v items=%#v", records, items)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -1,5 +1,8 @@
 # Build stage
-FROM golang:1.26.6-alpine@sha256:3889b425f035be855a72fb4755265311293b6d414521f0a519d819df32222d83 AS builder
+FROM --platform=$BUILDPLATFORM golang:1.26.6-alpine@sha256:3889b425f035be855a72fb4755265311293b6d414521f0a519d819df32222d83 AS builder
+
+ARG TARGETOS
+ARG TARGETARCH
 
 # Install build dependencies
 RUN apk add --no-cache git ca-certificates tzdata
@@ -17,12 +20,12 @@ RUN go mod download
 COPY llm_gateway/ ./
 
 # Build static binaries (gateway and init-admin)
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build \
     -ldflags='-w -s -extldflags "-static"' \
     -o /build/gateway \
     ./cmd/gateway
 
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} go build \
     -ldflags='-w -s -extldflags "-static"' \
     -o /build/init-admin \
     ./cmd/init-admin
@@ -45,7 +48,7 @@ COPY --from=builder /build/gateway /app/gateway
 COPY --from=builder /build/init-admin /app/init-admin
 
 # Copy migrations (if needed for runtime)
-COPY --from=builder /build/internal/storage/migrations /app/migrations
+COPY --from=builder /build/migrations /app/migrations
 
 # Create log directory with proper permissions
 RUN mkdir -p /var/log/llm-gateway && \

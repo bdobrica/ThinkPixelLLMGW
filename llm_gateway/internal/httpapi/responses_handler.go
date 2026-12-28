@@ -18,7 +18,10 @@ import (
 	"llm_gateway/internal/providers"
 	"llm_gateway/internal/responses"
 	"llm_gateway/internal/storage"
+	"llm_gateway/internal/utils"
 )
+
+var responsesLogger = utils.NewLogger("responses-handler", utils.Info)
 
 type nativeResponsesTransport struct{ provider providers.ResponsesProvider }
 
@@ -107,6 +110,7 @@ func writeResponseResourceError(w http.ResponseWriter, err error) {
 		writeResponsesError(w, http.StatusNotFound, nil, "not_found", "response not found")
 		return
 	}
+	responsesLogger.Error("responses state operation failed", "error", err)
 	writeResponsesError(w, http.StatusInternalServerError, nil, "server_error", "response state unavailable")
 }
 
