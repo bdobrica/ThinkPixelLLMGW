@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+
+	"llm_gateway/internal/models"
 )
 
 func TestEnsureStreamUsageInPayload(t *testing.T) {
@@ -106,5 +108,40 @@ func TestParseUsageRecordIDs_Invalid(t *testing.T) {
 	_, _, err = parseUsageRecordIDs(uuid.New().String(), "not-a-uuid")
 	if err == nil {
 		t.Fatal("expected error for invalid request UUID")
+	}
+}
+
+func TestBillableUsageRecord_AvoidsDoubleCountingOpenAIAndPreservesBedrock(t *testing.T) {
+	model := &models.Model{
+		PricingComponents: []models.PricingComponent{
+			{Direction: models.PricingDirectionInput, Modality: models.PricingModalityText, Unit: models.PricingUnit1KTokens, Price: 0.002},
+			{Direction: models.PricingDirectionCache, Modality: models.PricingModalityText, Unit: models.PricingUnit1KTokens, Price: 0.0005},
+			{Direction: models.PricingDirectionOutput, Modality: models.PricingModalityText, Unit: models.PricingUnit1KTokens, Price: 0.01},
+		},
+	}
+
+	// OpenAI: 1000 input (800 cached, 200 uncached) + 200 output (150 reasoning, 50 text).
+	// Expected: 200/1000*0.002 + 800/1000*0.0005 + 200/1000*0.01 = 0.0004 + 0.0004 + 0.002 = 0.0028.
+	openAIRec := billableUsageRecord("openai", 1000, 200, 800, 150)
+	if got := model.CalculateCostNanoUSD(openAIRec); got != models.MustNanoUSD(0.0028) {
+		t.Fatalf("OpenAI cost = %d nano-USD, want %d", got, models.MustNanoUSD(0.0028))
+	}
+
+	// Without a cache pricing component, cached tokens fall back to input rate (1000/1000*0.002 + 200/1000*0.01 = 0.004).
+	noCacheModel := &models.Model{
+		PricingComponents: []models.PricingComponent{
+			{Direction: models.PricingDirectionInput, Modality: models.PricingModalityText, Unit: models.PricingUnit1KTokens, Price: 0.002},
+			{Direction: models.PricingDirectionOutput, Modality: models.PricingModalityText, Unit: models.PricingUnit1KTokens, Price: 0.01},
+		},
+	}
+	if got := noCacheModel.CalculateCostNanoUSD(openAIRec); got != models.MustNanoUSD(0.004) {
+		t.Fatalf("OpenAI no-cache fallback cost = %d nano-USD, want %d", got, models.MustNanoUSD(0.004))
+	}
+
+	// Bedrock: 1000 uncached input + 800 separate cache-read tokens + 200 output.
+	// Expected: 1000/1000*0.002 + 800/1000*0.0005 + 200/1000*0.01 = 0.002 + 0.0004 + 0.002 = 0.0044.
+	bedrockRec := billableUsageRecord("bedrock", 1000, 200, 800, 0)
+	if got := model.CalculateCostNanoUSD(bedrockRec); got != models.MustNanoUSD(0.0044) {
+		t.Fatalf("Bedrock cost = %d nano-USD, want %d", got, models.MustNanoUSD(0.0044))
 	}
 }

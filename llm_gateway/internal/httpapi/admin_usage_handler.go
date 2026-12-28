@@ -142,7 +142,7 @@ func (h *AdminUsageHandler) Monthly(w http.ResponseWriter, r *http.Request) {
 	for _, s := range result.Summaries {
 		cost := s.TotalCostNanoUSD.Float64()
 		totalCost += int64(s.TotalCostNanoUSD)
-		tokens := s.TotalInputTokens + s.TotalOutputTokens + s.TotalCachedTokens + s.TotalReasoningTokens
+		tokens := s.TotalInputTokens + s.TotalOutputTokens
 		totalRequests += s.TotalRequests
 		totalTokens += tokens
 		items = append(items, map[string]interface{}{"api_key_id": s.APIKeyID, "api_key_name": s.APIKeyName, "year": s.Year, "month": s.Month, "total_requests": s.TotalRequests, "total_input_tokens": s.TotalInputTokens, "total_output_tokens": s.TotalOutputTokens, "total_cached_tokens": s.TotalCachedTokens, "total_reasoning_tokens": s.TotalReasoningTokens, "total_tokens": tokens, "total_cost_usd": cost, "currency": "USD"})

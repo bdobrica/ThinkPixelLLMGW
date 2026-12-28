@@ -140,11 +140,14 @@ func (m *Model) CalculateCostNanoUSD(usageRecord UsageRecord) NanoUSD {
 		}
 	}
 
-	// Calculate cached tokens cost (typically cheaper or free)
-	// Some APIs return cached tokens separately, others include them in input tokens
+	// Calculate cached tokens cost (typically cheaper than uncached input).
+	// Fall back to regular input pricing if no cache-specific component exists.
 	if usageRecord.CachedTokens > 0 {
-		// Try to find cache-specific pricing first
-		if component := m.findPricingComponent(PricingDirectionCache, PricingModalityText); component != nil {
+		component := m.findPricingComponent(PricingDirectionCache, PricingModalityText)
+		if component == nil {
+			component = m.findPricingComponent(PricingDirectionInput, PricingModalityText)
+		}
+		if component != nil {
 			total += m.calculateComponentCostNanoUSD(component, usageRecord.CachedTokens)
 		}
 	}

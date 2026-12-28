@@ -211,15 +211,7 @@ func (d *Dependencies) handleNonStreamingResponse(
 	if modelDetails != nil {
 		// Type assert to get the actual model with pricing components
 		if details, ok := modelDetails.(*storage.ModelWithDetails); ok && details.Model != nil {
-			// Create usage record from response
-			usageRecord := models.UsageRecord{
-				InputTokens:     pResp.InputTokens,
-				OutputTokens:    pResp.OutputTokens,
-				CachedTokens:    pResp.CachedTokens,
-				ReasoningTokens: pResp.ReasoningTokens,
-			}
-
-			// Calculate cost using model's pricing components
+			usageRecord := billableUsageRecord(provider.Type(), pResp.InputTokens, pResp.OutputTokens, pResp.CachedTokens, pResp.ReasoningTokens)
 			actualCost = details.Model.CalculateCost(usageRecord)
 		}
 	}
@@ -414,12 +406,7 @@ func (d *Dependencies) handleStreamingResponse(
 
 	if modelDetails != nil {
 		if details, ok := modelDetails.(*storage.ModelWithDetails); ok && details.Model != nil {
-			usageRecord := models.UsageRecord{
-				InputTokens:     inputTokens,
-				OutputTokens:    outputTokens,
-				CachedTokens:    cachedTokens,
-				ReasoningTokens: reasoningTokens,
-			}
+			usageRecord := billableUsageRecord(provider.Type(), inputTokens, outputTokens, cachedTokens, reasoningTokens)
 			totalCost = details.Model.CalculateCost(usageRecord)
 		}
 	}
@@ -500,6 +487,26 @@ func (d *Dependencies) handleStreamingResponse(
 		totalCost,
 		time.Since(start),
 	)
+}
+
+// billableUsageRecord converts provider-reported usage counters into disjoint
+// billable buckets expected by Model.CalculateCostNanoUSD. OpenAI and Vertex AI
+// report cached_tokens as a subset of input/prompt tokens and reasoning_tokens
+// as a subset of output/completion tokens, whereas Bedrock Converse reports
+// cache-read input tokens separately from input tokens.
+func billableUsageRecord(providerType string, inputTokens, outputTokens, cachedTokens, reasoningTokens int) models.UsageRecord {
+	uncachedInput := inputTokens
+	nonReasoningOutput := outputTokens
+	if providerType != "bedrock" {
+		uncachedInput = max(0, inputTokens-cachedTokens)
+		nonReasoningOutput = max(0, outputTokens-reasoningTokens)
+	}
+	return models.UsageRecord{
+		InputTokens:     uncachedInput,
+		OutputTokens:    nonReasoningOutput,
+		CachedTokens:    cachedTokens,
+		ReasoningTokens: reasoningTokens,
+	}
 }
 
 // ensureStreamUsageInPayload requests usage in final streaming chunk for OpenAI-compatible APIs.

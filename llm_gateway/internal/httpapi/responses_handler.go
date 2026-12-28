@@ -195,8 +195,8 @@ func (d *Dependencies) handleResponses(w http.ResponseWriter, r *http.Request) {
 	usage := result.Usage
 	actualCost := 0.0
 	if usage != nil {
-		actualCost = details.CalculateCost(models.UsageRecord{InputTokens: usage.InputTokens, OutputTokens: usage.OutputTokens,
-			CachedTokens: usage.InputTokensDetails.CachedTokens, ReasoningTokens: usage.OutputTokensDetails.ReasoningTokens})
+		actualCost = details.CalculateCost(billableUsageRecord(provider.Type(), usage.InputTokens, usage.OutputTokens,
+			usage.InputTokensDetails.CachedTokens, usage.OutputTokensDetails.ReasoningTokens))
 	}
 	d.enqueueLogRecord(&logging.LogRecord{Timestamp: time.Now(), RequestID: requestID, APIKeyID: apiKey.ID, APIKeyName: apiKey.Name,
 		Provider: provider.Type(), Model: providerModel, Alias: request.Model, ProviderMs: time.Since(start).Milliseconds(),
@@ -271,12 +271,7 @@ func (d *Dependencies) handleResponsesStream(
 		outputTokens = summary.Usage.OutputTokens
 		cachedTokens = summary.Usage.InputTokensDetails.CachedTokens
 		reasoningTokens = summary.Usage.OutputTokensDetails.ReasoningTokens
-		actualCost = details.CalculateCost(models.UsageRecord{
-			InputTokens:     inputTokens,
-			OutputTokens:    outputTokens,
-			CachedTokens:    cachedTokens,
-			ReasoningTokens: reasoningTokens,
-		})
+		actualCost = details.CalculateCost(billableUsageRecord(providerType, inputTokens, outputTokens, cachedTokens, reasoningTokens))
 	}
 
 	accountingStatus := "reported"
