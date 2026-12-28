@@ -403,6 +403,66 @@ func TestCreateTranslatedStreamUpstreamErrorBeforeHeaders(t *testing.T) {
 	}
 }
 
+func TestCreateTranslatedIgnoresClientMetadataAndRejectsNamespaceTools(t *testing.T) {
+	store := &fakeStateStore{}
+	transport := &fakeTranslatedTransport{
+		resp: &TransportResponse{
+			StatusCode: http.StatusOK,
+			Body:       []byte(`{"id":"chatcmpl_1","object":"chat.completion","created":1,"model":"google/gemini-2.5-pro","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}`),
+		},
+	}
+	caps, _ := ProviderCapabilities("vertexai")
+	input := "hi"
+	_, _, err := (&Orchestrator{Store: store}).CreateTranslated(
+		context.Background(),
+		CreateRequest{
+			Model:          "gemini",
+			Input:          Input{Set: true, String: &input},
+			ClientMetadata: map[string]string{"session_id": "sess_1"},
+		},
+		CreateOptions{
+			Owner:               uuid.New(),
+			ProviderModel:       "google/gemini-2.5-pro",
+			ProviderType:        "vertexai",
+			Capabilities:        caps,
+			MaxContextTokens:    4096,
+			TranslatedTransport: transport,
+		},
+	)
+	if err != nil {
+		t.Fatalf("CreateTranslated with client_metadata failed: %v", err)
+	}
+	if _, leaked := transport.payload["client_metadata"]; leaked {
+		t.Fatalf("client_metadata must not be forwarded to Chat Completions: %#v", transport.payload)
+	}
+
+	_, _, err = (&Orchestrator{Store: store}).CreateTranslated(
+		context.Background(),
+		CreateRequest{
+			Model: "gemini",
+			Input: Input{Set: true, String: &input},
+			Tools: []Tool{{
+				Type:        "namespace",
+				Name:        "mcp",
+				Description: "MCP",
+				Tools:       []Tool{{Type: "function", Name: "echo", Parameters: map[string]any{"type": "object"}}},
+			}},
+		},
+		CreateOptions{
+			Owner:               uuid.New(),
+			ProviderModel:       "google/gemini-2.5-pro",
+			ProviderType:        "vertexai",
+			Capabilities:        caps,
+			MaxContextTokens:    4096,
+			TranslatedTransport: transport,
+		},
+	)
+	var validationErr *ValidationError
+	if !errors.As(err, &validationErr) || validationErr.Code != "unsupported_tool" {
+		t.Fatalf("expected unsupported_tool for namespace on translated route, got %v", err)
+	}
+}
+
 func parseWrittenSSEFrames(t *testing.T, raw []byte) []StreamEvent {
 	t.Helper()
 	reader := newUpstreamSSEReader(io.NopCloser(bytes.NewReader(raw)))

@@ -26,6 +26,8 @@ const (
 	EventRefusalDone                EventType = "response.refusal.done"
 	EventFunctionCallArgumentsDelta EventType = "response.function_call_arguments.delta"
 	EventFunctionCallArgumentsDone  EventType = "response.function_call_arguments.done"
+	EventCustomToolCallInputDelta   EventType = "response.custom_tool_call_input.delta"
+	EventCustomToolCallInputDone    EventType = "response.custom_tool_call_input.done"
 	EventReasoningSummaryPartAdded  EventType = "response.reasoning_summary_part.added"
 	EventReasoningSummaryPartDone   EventType = "response.reasoning_summary_part.done"
 	EventReasoningSummaryTextDelta  EventType = "response.reasoning_summary_text.delta"
@@ -99,6 +101,14 @@ type FunctionArgumentsEvent struct {
 	Arguments   string `json:"arguments,omitempty"`
 }
 
+type CustomToolCallInputEvent struct {
+	EventBase
+	ItemID      string `json:"item_id"`
+	OutputIndex int    `json:"output_index"`
+	Delta       string `json:"delta,omitempty"`
+	Input       string `json:"input,omitempty"`
+}
+
 type ReasoningSummaryPartEvent struct {
 	EventBase
 	ItemID       string      `json:"item_id"`
@@ -148,6 +158,8 @@ func DecodeStreamEvent(data []byte) (StreamEvent, error) {
 		event = &OutputTextAnnotationEvent{}
 	case EventFunctionCallArgumentsDelta, EventFunctionCallArgumentsDone:
 		event = &FunctionArgumentsEvent{}
+	case EventCustomToolCallInputDelta, EventCustomToolCallInputDone:
+		event = &CustomToolCallInputEvent{}
 	case EventReasoningSummaryPartAdded, EventReasoningSummaryPartDone:
 		event = &ReasoningSummaryPartEvent{}
 	case EventReasoningSummaryTextDelta, EventReasoningSummaryTextDone:

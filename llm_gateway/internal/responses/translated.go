@@ -436,6 +436,15 @@ func validateTranslatedRequestFeatures(request CreateRequest, providerType strin
 			return invalid("text.format.type", "unsupported_parameter", "unsupported text format %q", request.Text.Format.Type)
 		}
 	}
+	for index, tool := range request.Tools {
+		param := fmt.Sprintf("tools[%d]", index)
+		switch tool.Type {
+		case "namespace":
+			return invalid(param, "unsupported_tool", "namespace tools are not supported for translated providers")
+		case "custom":
+			return invalid(param, "unsupported_tool", "custom tools are not supported for translated providers")
+		}
+	}
 	for index, item := range request.Input.Items {
 		param := fmt.Sprintf("input[%d]", index)
 		switch item.Type {
@@ -447,6 +456,11 @@ func validateTranslatedRequestFeatures(request CreateRequest, providerType strin
 			if !functionsAllowed {
 				return invalid(param+".type", "unsupported_item_type", "function items are not supported for the selected translated provider")
 			}
+			if item.Namespace != "" {
+				return invalid(param+".namespace", "unsupported_parameter", "namespaced function items are not supported for translated providers")
+			}
+		case "custom_tool_call", "custom_tool_call_output":
+			return invalid(param+".type", "unsupported_item_type", "custom tool items are not supported for translated providers")
 		case "reasoning":
 			return invalid(param+".type", "unsupported_item_type", "reasoning input items are not supported for translated providers")
 		}

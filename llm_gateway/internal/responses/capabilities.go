@@ -20,6 +20,8 @@ type Capabilities struct {
 	StateStorage          SupportMode `json:"state_storage"`
 	ReasoningItems        SupportMode `json:"reasoning_items"`
 	FunctionTools         SupportMode `json:"function_tools"`
+	CustomTools           SupportMode `json:"custom_tools"`
+	NamespaceTools        SupportMode `json:"namespace_tools"`
 	ParallelFunctionCalls SupportMode `json:"parallel_function_calls"`
 	WebSearch             SupportMode `json:"web_search"`
 	FileSearch            SupportMode `json:"file_search"`
@@ -30,20 +32,23 @@ type Capabilities struct {
 var providerCapabilities = map[string]Capabilities{
 	"openai": {
 		Provider: "openai", ResponsesEnabled: true, ResponsesTransport: SupportNative, StateStorage: SupportNative,
-		ReasoningItems: SupportNative, FunctionTools: SupportNative, ParallelFunctionCalls: SupportNative,
-		WebSearch: SupportUnavailable, FileSearch: SupportUnavailable, CodeInterpreter: SupportUnavailable,
+		ReasoningItems: SupportNative, FunctionTools: SupportNative, CustomTools: SupportNative, NamespaceTools: SupportNative,
+		ParallelFunctionCalls: SupportNative,
+		WebSearch:             SupportUnavailable, FileSearch: SupportUnavailable, CodeInterpreter: SupportUnavailable,
 		StreamingEvents: SupportNative,
 	},
 	"vertexai": {
 		Provider: "vertexai", ResponsesEnabled: true, ResponsesTransport: SupportTranslated, StateStorage: SupportGateway,
-		ReasoningItems: SupportUnavailable, FunctionTools: SupportTranslated, ParallelFunctionCalls: SupportTranslated,
-		WebSearch: SupportUnavailable, FileSearch: SupportUnavailable, CodeInterpreter: SupportUnavailable,
+		ReasoningItems: SupportUnavailable, FunctionTools: SupportTranslated, CustomTools: SupportUnavailable, NamespaceTools: SupportUnavailable,
+		ParallelFunctionCalls: SupportTranslated,
+		WebSearch:             SupportUnavailable, FileSearch: SupportUnavailable, CodeInterpreter: SupportUnavailable,
 		StreamingEvents: SupportTranslated,
 	},
 	"bedrock": {
 		Provider: "bedrock", ResponsesEnabled: true, ResponsesTransport: SupportTranslated, StateStorage: SupportGateway,
-		ReasoningItems: SupportUnavailable, FunctionTools: SupportUnavailable, ParallelFunctionCalls: SupportUnavailable,
-		WebSearch: SupportUnavailable, FileSearch: SupportUnavailable, CodeInterpreter: SupportUnavailable,
+		ReasoningItems: SupportUnavailable, FunctionTools: SupportUnavailable, CustomTools: SupportUnavailable, NamespaceTools: SupportUnavailable,
+		ParallelFunctionCalls: SupportUnavailable,
+		WebSearch:             SupportUnavailable, FileSearch: SupportUnavailable, CodeInterpreter: SupportUnavailable,
 		StreamingEvents: SupportTranslated,
 	},
 }
@@ -60,6 +65,8 @@ type ModelCapabilities struct {
 	StateStorage          bool
 	Reasoning             bool
 	FunctionTools         bool
+	CustomTools           bool
+	NamespaceTools        bool
 	ParallelFunctionCalls bool
 	Streaming             bool
 	WebSearch             bool
@@ -74,6 +81,8 @@ func ResolveModelCapabilities(provider Capabilities, supportsReasoning, supports
 		StateStorage:          provider.ResponsesEnabled && available(provider.StateStorage),
 		Reasoning:             provider.ResponsesEnabled && supportsReasoning && available(provider.ReasoningItems),
 		FunctionTools:         provider.ResponsesEnabled && supportsFunctions && available(provider.FunctionTools),
+		CustomTools:           provider.ResponsesEnabled && supportsFunctions && available(provider.CustomTools),
+		NamespaceTools:        provider.ResponsesEnabled && supportsFunctions && available(provider.NamespaceTools),
 		ParallelFunctionCalls: provider.ResponsesEnabled && supportsFunctions && supportsParallel && available(provider.ParallelFunctionCalls),
 		Streaming:             provider.ResponsesEnabled && supportsStreaming && available(provider.StreamingEvents),
 		WebSearch:             provider.ResponsesEnabled && supportsWebSearch && available(provider.WebSearch),
@@ -103,23 +112,60 @@ func ValidateCapabilities(request CreateRequest, capabilities ModelCapabilities)
 	}
 	for index, tool := range request.Tools {
 		param := "tools[" + strconv.Itoa(index) + "]"
-		switch tool.Type {
-		case "function":
-			if !capabilities.FunctionTools {
-				return invalid(param, "unsupported_tool", "the selected model does not support function tools")
+		if err := validateToolCapabilities(param, tool, capabilities); err != nil {
+			return err
+		}
+	}
+	for index, item := range request.Input.Items {
+		param := "input[" + strconv.Itoa(index) + "]"
+		switch item.Type {
+		case "function_call":
+			if item.Namespace != "" && !capabilities.NamespaceTools {
+				return invalid(param+".namespace", "unsupported_parameter", "the selected route does not support namespace tools")
 			}
-		case "web_search", "web_search_preview":
-			if !capabilities.WebSearch {
-				return invalid(param, "unsupported_tool", "web search is not enabled for the selected route")
+		case "custom_tool_call", "custom_tool_call_output":
+			if !capabilities.CustomTools {
+				return invalid(param+".type", "unsupported_item_type", "the selected route does not support custom tool calls")
 			}
-		case "file_search":
-			if !capabilities.FileSearch {
-				return invalid(param, "unsupported_tool", "file search is not enabled for the selected route")
+			if item.Namespace != "" && !capabilities.NamespaceTools {
+				return invalid(param+".namespace", "unsupported_parameter", "the selected route does not support namespace tools")
 			}
-		case "code_interpreter":
-			if !capabilities.CodeInterpreter {
-				return invalid(param, "unsupported_tool", "code interpreter is not enabled for the selected route")
+		}
+	}
+	return nil
+}
+
+func validateToolCapabilities(param string, tool Tool, capabilities ModelCapabilities) error {
+	switch tool.Type {
+	case "function":
+		if !capabilities.FunctionTools {
+			return invalid(param, "unsupported_tool", "the selected model does not support function tools")
+		}
+	case "custom":
+		if !capabilities.CustomTools {
+			return invalid(param, "unsupported_tool", "the selected route does not support custom tools")
+		}
+	case "namespace":
+		if !capabilities.NamespaceTools {
+			return invalid(param, "unsupported_tool", "the selected route does not support namespace tools")
+		}
+		for childIndex, child := range tool.Tools {
+			childParam := param + ".tools[" + strconv.Itoa(childIndex) + "]"
+			if err := validateToolCapabilities(childParam, child, capabilities); err != nil {
+				return err
 			}
+		}
+	case "web_search", "web_search_preview":
+		if !capabilities.WebSearch {
+			return invalid(param, "unsupported_tool", "web search is not enabled for the selected route")
+		}
+	case "file_search":
+		if !capabilities.FileSearch {
+			return invalid(param, "unsupported_tool", "file search is not enabled for the selected route")
+		}
+	case "code_interpreter":
+		if !capabilities.CodeInterpreter {
+			return invalid(param, "unsupported_tool", "code interpreter is not enabled for the selected route")
 		}
 	}
 	return nil

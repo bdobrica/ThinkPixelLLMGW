@@ -31,31 +31,33 @@ const (
 )
 
 type CreateRequest struct {
-	Model              string             `json:"model"`
-	Input              Input              `json:"input"`
-	Instructions       json.RawMessage    `json:"instructions,omitempty"`
-	PreviousResponseID string             `json:"previous_response_id,omitempty"`
-	Conversation       *ConversationParam `json:"conversation,omitempty"`
-	Store              *bool              `json:"store,omitempty"`
-	Stream             bool               `json:"stream,omitempty"`
-	Background         bool               `json:"background,omitempty"`
-	StreamOptions      *StreamOptions     `json:"stream_options,omitempty"`
-	Tools              []Tool             `json:"tools,omitempty"`
-	ToolChoice         json.RawMessage    `json:"tool_choice,omitempty"`
-	ParallelToolCalls  *bool              `json:"parallel_tool_calls,omitempty"`
-	MaxToolCalls       *int               `json:"max_tool_calls,omitempty"`
-	MaxOutputTokens    *int               `json:"max_output_tokens,omitempty"`
-	Reasoning          *ReasoningConfig   `json:"reasoning,omitempty"`
-	Text               *TextConfig        `json:"text,omitempty"`
-	Include            []Include          `json:"include,omitempty"`
-	Metadata           map[string]string  `json:"metadata,omitempty"`
-	Truncation         Truncation         `json:"truncation,omitempty"`
-	Temperature        *float64           `json:"temperature,omitempty"`
-	TopP               *float64           `json:"top_p,omitempty"`
-	TopLogprobs        *int               `json:"top_logprobs,omitempty"`
-	ServiceTier        string             `json:"service_tier,omitempty"`
-	SafetyIdentifier   string             `json:"safety_identifier,omitempty"`
-	PromptCacheKey     string             `json:"prompt_cache_key,omitempty"`
+	Model                string             `json:"model"`
+	Input                Input              `json:"input"`
+	Instructions         json.RawMessage    `json:"instructions,omitempty"`
+	PreviousResponseID   string             `json:"previous_response_id,omitempty"`
+	Conversation         *ConversationParam `json:"conversation,omitempty"`
+	Store                *bool              `json:"store,omitempty"`
+	Stream               bool               `json:"stream,omitempty"`
+	Background           bool               `json:"background,omitempty"`
+	StreamOptions        *StreamOptions     `json:"stream_options,omitempty"`
+	Tools                []Tool             `json:"tools,omitempty"`
+	ToolChoice           json.RawMessage    `json:"tool_choice,omitempty"`
+	ParallelToolCalls    *bool              `json:"parallel_tool_calls,omitempty"`
+	MaxToolCalls         *int               `json:"max_tool_calls,omitempty"`
+	MaxOutputTokens      *int               `json:"max_output_tokens,omitempty"`
+	Reasoning            *ReasoningConfig   `json:"reasoning,omitempty"`
+	Text                 *TextConfig        `json:"text,omitempty"`
+	Include              []Include          `json:"include,omitempty"`
+	Metadata             map[string]string  `json:"metadata,omitempty"`
+	ClientMetadata       map[string]string  `json:"client_metadata,omitempty"`
+	Truncation           Truncation         `json:"truncation,omitempty"`
+	Temperature          *float64           `json:"temperature,omitempty"`
+	TopP                 *float64           `json:"top_p,omitempty"`
+	TopLogprobs          *int               `json:"top_logprobs,omitempty"`
+	ServiceTier          string             `json:"service_tier,omitempty"`
+	SafetyIdentifier     string             `json:"safety_identifier,omitempty"`
+	PromptCacheKey       string             `json:"prompt_cache_key,omitempty"`
+	PromptCacheRetention string             `json:"prompt_cache_retention,omitempty"`
 }
 
 type ConversationParam struct {
@@ -164,11 +166,14 @@ type InputItem struct {
 	Type      string          `json:"type,omitempty"`
 	ID        string          `json:"id,omitempty"`
 	Role      string          `json:"role,omitempty"`
+	Phase     string          `json:"phase,omitempty"`
 	Status    Status          `json:"status,omitempty"`
 	Content   json.RawMessage `json:"content,omitempty"`
 	CallID    string          `json:"call_id,omitempty"`
+	Namespace string          `json:"namespace,omitempty"`
 	Name      string          `json:"name,omitempty"`
 	Arguments string          `json:"arguments,omitempty"`
+	Input     string          `json:"input,omitempty"`
 	Output    json.RawMessage `json:"output,omitempty"`
 	Summary   []SummaryPart   `json:"summary,omitempty"`
 	Encrypted string          `json:"encrypted_content,omitempty"`
@@ -178,6 +183,7 @@ type InputContentPart struct {
 	Type     string `json:"type"`
 	Text     string `json:"text,omitempty"`
 	ImageURL string `json:"image_url,omitempty"`
+	Detail   string `json:"detail,omitempty"`
 	FileID   string `json:"file_id,omitempty"`
 	FileData string `json:"file_data,omitempty"`
 	Filename string `json:"filename,omitempty"`
@@ -188,10 +194,13 @@ type OutputItem struct {
 	ID               string          `json:"id"`
 	Status           Status          `json:"status,omitempty"`
 	Role             string          `json:"role,omitempty"`
+	Phase            string          `json:"phase,omitempty"`
 	Content          []OutputContent `json:"content,omitempty"`
 	CallID           string          `json:"call_id,omitempty"`
+	Namespace        string          `json:"namespace,omitempty"`
 	Name             string          `json:"name,omitempty"`
 	Arguments        string          `json:"arguments,omitempty"`
+	Input            string          `json:"input,omitempty"`
 	Summary          []SummaryPart   `json:"summary,omitempty"`
 	EncryptedContent string          `json:"encrypted_content,omitempty"`
 	Action           json.RawMessage `json:"action,omitempty"`
@@ -212,12 +221,21 @@ type SummaryPart struct {
 	Text string `json:"text"`
 }
 
+type ToolFormat struct {
+	Type       string `json:"type"`
+	Syntax     string `json:"syntax,omitempty"`
+	Definition string `json:"definition,omitempty"`
+}
+
 type Tool struct {
 	Type              string          `json:"type"`
 	Name              string          `json:"name,omitempty"`
 	Description       string          `json:"description,omitempty"`
 	Parameters        map[string]any  `json:"parameters,omitempty"`
 	Strict            *bool           `json:"strict,omitempty"`
+	DeferLoading      *bool           `json:"defer_loading,omitempty"`
+	Format            *ToolFormat     `json:"format,omitempty"`
+	Tools             []Tool          `json:"tools,omitempty"`
 	VectorStoreIDs    []string        `json:"vector_store_ids,omitempty"`
 	MaxNumResults     *int            `json:"max_num_results,omitempty"`
 	Filters           json.RawMessage `json:"filters,omitempty"`

@@ -376,15 +376,16 @@ func (r *nativeStreamRewriter) rewriteEvent(ctx context.Context, store StateStor
 		if err := r.rewriteOutputItem(&value.Item); err != nil {
 			return err
 		}
-		if value.Type == EventOutputItemAdded && value.Item.Type == "function_call" {
+		isClientToolCall := value.Item.Type == "function_call" || value.Item.Type == "custom_tool_call"
+		if value.Type == EventOutputItemAdded && isClientToolCall {
 			r.functionCalls++
 			if !r.parallelAllowed && r.functionCalls > 1 {
 				return fmt.Errorf("provider returned %d calls with parallel_tool_calls=false", r.functionCalls)
 			}
 		}
-		if value.Type == EventOutputItemDone && value.Item.Type == "function_call" {
-			if value.Item.CallID == "" || !functionNamePattern.MatchString(value.Item.Name) || !json.Valid([]byte(value.Item.Arguments)) {
-				return fmt.Errorf("function_call at output index %d is malformed", value.OutputIndex)
+		if value.Type == EventOutputItemDone && isClientToolCall {
+			if err := validateClientToolCallItem(&value.Item, value.OutputIndex); err != nil {
+				return err
 			}
 			if _, duplicate := r.seenCallIDs[value.Item.CallID]; duplicate {
 				return fmt.Errorf("duplicate provider call_id %q", value.Item.CallID)
@@ -419,6 +420,12 @@ func (r *nativeStreamRewriter) rewriteEvent(ctx context.Context, store StateStor
 		}
 		value.ItemID = id
 	case *FunctionArgumentsEvent:
+		id, err := r.lookupItemID(value.ItemID)
+		if err != nil {
+			return err
+		}
+		value.ItemID = id
+	case *CustomToolCallInputEvent:
 		id, err := r.lookupItemID(value.ItemID)
 		if err != nil {
 			return err

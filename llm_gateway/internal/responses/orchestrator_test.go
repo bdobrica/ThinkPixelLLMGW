@@ -246,6 +246,58 @@ func TestNormalizeFunctionCallsPreservesOrderAndAssignsStableItems(t *testing.T)
 	}
 }
 
+func TestCreateNativeForwardsClientMetadataAndNamespaceTools(t *testing.T) {
+	store := &fakeStateStore{}
+	transport := &fakeNativeTransport{
+		body: []byte(`{"id":"resp_up_ns","object":"response","created_at":1,"status":"completed","error":null,"incomplete_details":null,"model":"gpt-6-luna","previous_response_id":null,"output":[{"type":"function_call","id":"fc_up_1","call_id":"call_ns_1","namespace":"demo_ns","name":"echo","arguments":"{\"text\":\"hi\"}","status":"completed"}],"tools":[],"tool_choice":"auto","parallel_tool_calls":true,"truncation":"disabled","usage":{"input_tokens":10,"input_tokens_details":{"cached_tokens":0},"output_tokens":5,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":15},"metadata":{},"store":false,"background":false,"max_output_tokens":null}`),
+	}
+	raw := `{
+		"model": "gpt-6-luna",
+		"store": false,
+		"input": "Call echo in demo_ns",
+		"client_metadata": {"session_id": "sess_1"},
+		"tools": [{
+			"type": "namespace",
+			"name": "demo_ns",
+			"description": "Demo namespace",
+			"tools": [{
+				"type": "function",
+				"name": "echo",
+				"description": "Echo text",
+				"parameters": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"], "additionalProperties": false},
+				"strict": true
+			}]
+		}]
+	}`
+	req, err := DecodeCreateRequest([]byte(raw))
+	if err != nil {
+		t.Fatalf("DecodeCreateRequest failed: %v", err)
+	}
+	res, _, err := (&Orchestrator{Store: store}).CreateNative(context.Background(), *req, CreateOptions{
+		Owner:         uuid.New(),
+		ProviderModel: "gpt-6-luna",
+		Transport:     transport,
+	})
+	if err != nil {
+		t.Fatalf("CreateNative failed: %v", err)
+	}
+	var sent map[string]any
+	if err := json.Unmarshal(transport.payload, &sent); err != nil {
+		t.Fatal(err)
+	}
+	cm, _ := sent["client_metadata"].(map[string]any)
+	if cm["session_id"] != "sess_1" {
+		t.Fatalf("client_metadata was not forwarded: %s", transport.payload)
+	}
+	tools, _ := sent["tools"].([]any)
+	if len(tools) != 1 {
+		t.Fatalf("tools were not forwarded: %s", transport.payload)
+	}
+	if len(res.Output) != 1 || res.Output[0].Namespace != "demo_ns" || res.Output[0].Name != "echo" || res.Output[0].ID == "fc_up_1" {
+		t.Fatalf("namespaced function_call not preserved/rewritten: %#v", res.Output)
+	}
+}
+
 func containsJSONField(payload []byte, key string) bool {
 	var value map[string]any
 	_ = json.Unmarshal(payload, &value)

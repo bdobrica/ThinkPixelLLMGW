@@ -172,6 +172,16 @@ func TestCreateRequestValidation(t *testing.T) {
 		{"invalid call arguments", `{"model":"gpt-5.1","input":[{"type":"function_call","call_id":"call_1","name":"weather","arguments":"{"}]}`, "input[0].arguments", "invalid_json"},
 		{"input item", `{"model":"gpt-5.1","input":[{"type":"message","role":"tool","content":"x"}]}`, "input[0].role", "invalid_value"},
 		{"include", `{"model":"gpt-5.1","input":"hello","include":["unknown"]}`, "include[0]", "invalid_value"},
+		{"client_metadata non-string", `{"model":"gpt-5.1","input":"hello","client_metadata":{"turn":1}}`, "", "invalid_json"},
+		{"client_metadata empty key", `{"model":"gpt-5.1","input":"hello","client_metadata":{"":"v"}}`, "client_metadata", "invalid_value"},
+		{"prompt_cache_retention invalid", `{"model":"gpt-5.1","input":"hello","prompt_cache_retention":"7d"}`, "prompt_cache_retention", "invalid_value"},
+		{"namespace missing description", `{"model":"gpt-5.1","input":"hello","tools":[{"type":"namespace","name":"mcp","tools":[{"type":"function","name":"echo","parameters":{"type":"object"}}]}]}`, "tools[0].description", "missing_required_parameter"},
+		{"namespace empty tools", `{"model":"gpt-5.1","input":"hello","tools":[{"type":"namespace","name":"mcp","description":"MCP tools","tools":[]}]}`, "tools[0].tools", "empty_array"},
+		{"nested namespace", `{"model":"gpt-5.1","input":"hello","tools":[{"type":"namespace","name":"outer","description":"Outer","tools":[{"type":"namespace","name":"inner","description":"Inner","tools":[{"type":"function","name":"echo","parameters":{"type":"object"}}]}]}]}`, "tools[0].tools[0].type", "invalid_value"},
+		{"duplicate tool name inside namespace", `{"model":"gpt-5.1","input":"hello","tools":[{"type":"namespace","name":"mcp","description":"MCP","tools":[{"type":"function","name":"echo","parameters":{"type":"object"}},{"type":"function","name":"echo","parameters":{"type":"object"}}]}]}`, "tools[0].tools[1].name", "invalid_value"},
+		{"custom tool invalid grammar syntax", `{"model":"gpt-5.1","input":"hello","tools":[{"type":"custom","name":"apply_patch","format":{"type":"grammar","syntax":"ebnf","definition":"x"}}]}`, "tools[0].format.syntax", "invalid_value"},
+		{"invalid message phase", `{"model":"gpt-5.1","input":[{"type":"message","role":"assistant","phase":"thinking","content":"hi"}]}`, "input[0].phase", "invalid_value"},
+		{"invalid function_call namespace", `{"model":"gpt-5.1","input":[{"type":"function_call","call_id":"call_1","namespace":"bad ns","name":"echo","arguments":"{}"}]}`, "input[0].namespace", "invalid_value"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -197,6 +207,84 @@ func TestMetadataLimits(t *testing.T) {
 	var validationError *ValidationError
 	if err := request.Validate(); !errors.As(err, &validationError) || validationError.Code != "metadata_key_too_long" {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestDecodeCreateRequestSupportsNamespaceToolsAndClientMetadata(t *testing.T) {
+	body := `{
+		"model": "gpt-6-luna",
+		"store": false,
+		"prompt_cache_retention": "24h",
+		"client_metadata": {
+			"x-codex-turn-metadata": "{\"turn_id\":\"turn_1\",\"workspace\":\"/repo\"}",
+			"x-codex-installation-id": "inst_123"
+		},
+		"input": [
+			{"type": "message", "role": "user", "content": "Run tool"},
+			{"type": "message", "role": "assistant", "phase": "commentary", "content": [{"type": "output_text", "text": "Calling tool"}]},
+			{"type": "function_call", "call_id": "call_1", "namespace": "ns_a", "name": "list", "arguments": "{\"limit\":5}"},
+			{"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+			{"type": "custom_tool_call", "call_id": "call_2", "namespace": "ns_b", "name": "apply_patch", "input": "*** Begin Patch"},
+			{"type": "custom_tool_call_output", "call_id": "call_2", "output": "patched"}
+		],
+		"tools": [
+			{
+				"type": "namespace",
+				"name": "ns_a",
+				"description": "Namespace A",
+				"tools": [
+					{
+						"type": "function",
+						"name": "list",
+						"description": "List items in A",
+						"parameters": {"type": "object", "properties": {"limit": {"type": "integer"}}, "required": ["limit"], "additionalProperties": false},
+						"strict": true,
+						"defer_loading": true
+					}
+				]
+			},
+			{
+				"type": "namespace",
+				"name": "ns_b",
+				"description": "Namespace B",
+				"tools": [
+					{
+						"type": "function",
+						"name": "list",
+						"description": "List items in B",
+						"parameters": {"type": "object", "properties": {}}
+					},
+					{
+						"type": "custom",
+						"name": "apply_patch",
+						"description": "Apply a freeform patch",
+						"format": {"type": "grammar", "syntax": "lark", "definition": "start: \"ok\""}
+					}
+				]
+			}
+		]
+	}`
+	request, err := DecodeCreateRequest([]byte(body))
+	if err != nil {
+		t.Fatalf("DecodeCreateRequest failed: %v", err)
+	}
+	if request.ClientMetadata["x-codex-installation-id"] != "inst_123" {
+		t.Fatalf("client_metadata lost: %#v", request.ClientMetadata)
+	}
+	if request.PromptCacheRetention != "24h" {
+		t.Fatalf("prompt_cache_retention = %q", request.PromptCacheRetention)
+	}
+	if len(request.Tools) != 2 || request.Tools[0].Type != "namespace" || len(request.Tools[0].Tools) != 1 || request.Tools[0].Tools[0].DeferLoading == nil || !*request.Tools[0].Tools[0].DeferLoading {
+		t.Fatalf("unexpected namespace tools decode: %#v", request.Tools)
+	}
+	if request.Input.Items[1].Phase != "commentary" || request.Input.Items[2].Namespace != "ns_a" || request.Input.Items[4].Namespace != "ns_b" {
+		t.Fatalf("unexpected input items decode: %#v", request.Input.Items)
+	}
+
+	openAI, _ := ProviderCapabilities("openai")
+	openAICaps := ResolveModelCapabilities(openAI, true, true, true, true, false)
+	if err := ValidateCapabilities(*request, openAICaps); err != nil {
+		t.Fatalf("OpenAI capabilities should allow namespace/custom tools: %v", err)
 	}
 }
 
@@ -237,6 +325,8 @@ func TestProviderConformanceRejectsUnqualifiedWorkBeforeExecution(t *testing.T) 
 		{"OpenAI model without streaming flag", "openai", `{"model":"test","input":"hello","stream":true}`, "stream", false},
 		{"OpenAI hosted web search", "openai", `{"model":"test","input":"hello","tools":[{"type":"web_search"}]}`, "tools[0]", true},
 		{"Vertex reasoning items", "vertexai", `{"model":"test","input":"hello","reasoning":{"effort":"medium"}}`, "reasoning", true},
+		{"Vertex namespace tools", "vertexai", `{"model":"test","input":"hello","tools":[{"type":"namespace","name":"mcp","description":"MCP","tools":[{"type":"function","name":"echo","parameters":{"type":"object"}}]}]}`, "tools[0]", true},
+		{"Vertex custom tools", "vertexai", `{"model":"test","input":"hello","tools":[{"type":"custom","name":"apply_patch","format":{"type":"text"}}]}`, "tools[0]", true},
 		{"Bedrock function tools", "bedrock", `{"model":"test","input":"hello","tools":[{"type":"function","name":"weather","parameters":{"type":"object"}}]}`, "tools[0]", true},
 	}
 	for _, test := range tests {

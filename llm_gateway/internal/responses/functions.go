@@ -39,7 +39,7 @@ func applyFunctionItem(itemType string, callID *string, _ json.RawMessage, unres
 		return nil
 	}
 	switch itemType {
-	case "function_call":
+	case "function_call", "custom_tool_call":
 		if _, exists := unresolved[*callID]; exists {
 			return invalid(param, "invalid_value", "duplicate function call_id %q", *callID)
 		}
@@ -47,7 +47,7 @@ func applyFunctionItem(itemType string, callID *string, _ json.RawMessage, unres
 			return invalid(param, "invalid_value", "function call_id %q was already resolved", *callID)
 		}
 		unresolved[*callID] = struct{}{}
-	case "function_call_output":
+	case "function_call_output", "custom_tool_call_output":
 		if _, exists := resolved[*callID]; exists {
 			return invalid(param, "invalid_value", "function call_id %q already has an output", *callID)
 		}
@@ -69,12 +69,12 @@ func validateFunctionCalls(response *Response, parallelAllowed, assignIDs bool) 
 	seen := map[string]struct{}{}
 	for index := range response.Output {
 		item := &response.Output[index]
-		if item.Type != "function_call" {
+		if item.Type != "function_call" && item.Type != "custom_tool_call" {
 			continue
 		}
 		callCount++
-		if item.CallID == "" || !functionNamePattern.MatchString(item.Name) || !json.Valid([]byte(item.Arguments)) {
-			return fmt.Errorf("function_call at output index %d is malformed", index)
+		if err := validateClientToolCallItem(item, index); err != nil {
+			return err
 		}
 		if _, duplicate := seen[item.CallID]; duplicate {
 			return fmt.Errorf("duplicate provider call_id %q", item.CallID)
@@ -93,6 +93,19 @@ func validateFunctionCalls(response *Response, parallelAllowed, assignIDs bool) 
 	}
 	if !parallelAllowed && callCount > 1 {
 		return fmt.Errorf("provider returned %d calls with parallel_tool_calls=false", callCount)
+	}
+	return nil
+}
+
+func validateClientToolCallItem(item *OutputItem, index int) error {
+	if item.CallID == "" || !functionNamePattern.MatchString(item.Name) {
+		return fmt.Errorf("%s at output index %d is malformed", item.Type, index)
+	}
+	if item.Namespace != "" && !functionNamePattern.MatchString(item.Namespace) {
+		return fmt.Errorf("%s at output index %d has invalid namespace", item.Type, index)
+	}
+	if item.Type == "function_call" && !json.Valid([]byte(item.Arguments)) {
+		return fmt.Errorf("function_call at output index %d is malformed", index)
 	}
 	return nil
 }

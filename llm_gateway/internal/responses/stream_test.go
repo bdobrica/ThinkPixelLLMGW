@@ -324,6 +324,81 @@ func TestCreateNativeStreamRejectsParallelCallsWhenDisallowed(t *testing.T) {
 	}
 }
 
+func TestCreateNativeStreamPreservesNamespaceAndCustomToolCallEvents(t *testing.T) {
+	store := &fakeStateStore{}
+	ssePayload := strings.Join([]string{
+		`event: response.created`,
+		`data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_up_1","object":"response","created_at":100,"status":"in_progress","error":null,"incomplete_details":null,"model":"gpt-6-luna","previous_response_id":null,"output":[],"tools":[],"tool_choice":"auto","parallel_tool_calls":true,"truncation":"disabled","usage":null,"metadata":{},"store":false,"background":false,"max_output_tokens":null}}`,
+		``,
+		`event: response.output_item.added`,
+		`data: {"type":"response.output_item.added","sequence_number":1,"output_index":0,"item":{"id":"fc_up_1","type":"function_call","call_id":"call_1","namespace":"demo_ns","name":"echo","arguments":"","status":"in_progress"}}`,
+		``,
+		`event: response.function_call_arguments.delta`,
+		`data: {"type":"response.function_call_arguments.delta","sequence_number":2,"item_id":"fc_up_1","output_index":0,"delta":"{\"text\":\"hi\"}"}`,
+		``,
+		`event: response.function_call_arguments.done`,
+		`data: {"type":"response.function_call_arguments.done","sequence_number":3,"item_id":"fc_up_1","output_index":0,"arguments":"{\"text\":\"hi\"}"}`,
+		``,
+		`event: response.output_item.done`,
+		`data: {"type":"response.output_item.done","sequence_number":4,"output_index":0,"item":{"id":"fc_up_1","type":"function_call","call_id":"call_1","namespace":"demo_ns","name":"echo","arguments":"{\"text\":\"hi\"}","status":"completed"}}`,
+		``,
+		`event: response.output_item.added`,
+		`data: {"type":"response.output_item.added","sequence_number":5,"output_index":1,"item":{"id":"ctc_up_1","type":"custom_tool_call","call_id":"call_2","namespace":"patch_ns","name":"apply_patch","input":"","status":"in_progress"}}`,
+		``,
+		`event: response.custom_tool_call_input.delta`,
+		`data: {"type":"response.custom_tool_call_input.delta","sequence_number":6,"item_id":"ctc_up_1","output_index":1,"delta":"HELLO"}`,
+		``,
+		`event: response.custom_tool_call_input.done`,
+		`data: {"type":"response.custom_tool_call_input.done","sequence_number":7,"item_id":"ctc_up_1","output_index":1,"input":"HELLO"}`,
+		``,
+		`event: response.output_item.done`,
+		`data: {"type":"response.output_item.done","sequence_number":8,"output_index":1,"item":{"id":"ctc_up_1","type":"custom_tool_call","call_id":"call_2","namespace":"patch_ns","name":"apply_patch","input":"HELLO","status":"completed"}}`,
+		``,
+		`event: response.completed`,
+		`data: {"type":"response.completed","sequence_number":9,"response":{"id":"resp_up_1","object":"response","created_at":100,"completed_at":101,"status":"completed","error":null,"incomplete_details":null,"model":"gpt-6-luna","previous_response_id":null,"output":[{"id":"fc_up_1","type":"function_call","call_id":"call_1","namespace":"demo_ns","name":"echo","arguments":"{\"text\":\"hi\"}","status":"completed"},{"id":"ctc_up_1","type":"custom_tool_call","call_id":"call_2","namespace":"patch_ns","name":"apply_patch","input":"HELLO","status":"completed"}],"tools":[],"tool_choice":"auto","parallel_tool_calls":true,"truncation":"disabled","usage":{"input_tokens":12,"input_tokens_details":{"cached_tokens":0},"output_tokens":8,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":20},"metadata":{},"store":false,"background":false,"max_output_tokens":null}}`,
+		``,
+		``,
+	}, "\n")
+
+	transport := &fakeStreamTransport{statusCode: 200, stream: &chunkedStream{chunks: []string{ssePayload}}}
+	out := &flushBuffer{}
+	input := "run tools"
+	summary, _, err := (&Orchestrator{Store: store}).CreateNativeStream(
+		context.Background(),
+		CreateRequest{
+			Model:          "gpt-6-luna",
+			Input:          Input{Set: true, String: &input},
+			Stream:         true,
+			ClientMetadata: map[string]string{"session_id": "sess_stream"},
+		},
+		CreateOptions{Owner: uuid.New(), ProviderModel: "gpt-6-luna", Transport: transport},
+		func(int) (*SSEWriter, error) { return NewSSEWriter(out), nil },
+	)
+	if err != nil {
+		t.Fatalf("CreateNativeStream failed: %v", err)
+	}
+	if !summary.Completed || summary.Status != StatusCompleted || !summary.UsageReported {
+		t.Fatalf("unexpected stream summary: %#v", summary)
+	}
+	events := parseSSEEvents(t, out.String())
+	if len(events) != 10 {
+		t.Fatalf("got %d events, want 10", len(events))
+	}
+	fnDone := events[4].(*OutputItemEvent)
+	if fnDone.Item.Namespace != "demo_ns" || fnDone.Item.ID == "fc_up_1" {
+		t.Fatalf("namespaced function_call event corrupted: %#v", fnDone.Item)
+	}
+	customDelta := events[6].(*CustomToolCallInputEvent)
+	customDone := events[8].(*OutputItemEvent)
+	if customDelta.ItemID != customDone.Item.ID || customDone.Item.ID == "ctc_up_1" || customDone.Item.Namespace != "patch_ns" || customDone.Item.Input != "HELLO" {
+		t.Fatalf("custom_tool_call stream corrupted: delta=%#v done=%#v", customDelta, customDone.Item)
+	}
+	completed := events[9].(*ResponseEvent)
+	if len(completed.Response.Output) != 2 || completed.Response.Output[0].Namespace != "demo_ns" || completed.Response.Output[1].Namespace != "patch_ns" {
+		t.Fatalf("terminal output lost namespace: %#v", completed.Response.Output)
+	}
+}
+
 func parseSSEEvents(t *testing.T, wire string) []StreamEvent {
 	t.Helper()
 	scanner := bufio.NewScanner(strings.NewReader(wire))

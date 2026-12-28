@@ -12,12 +12,12 @@ The snapshot is intentionally explicit. A future OpenAI field or item type is no
 The Go contract under `llm_gateway/internal/responses` currently represents:
 
 - string input or an ordered input-item array;
-- message items with text, image, or file content parts;
-- reasoning, function-call, and function-call-output items;
-- ordered message, reasoning, function, web-search, file-search, and code-interpreter output data;
+- message items with text, image, or file content parts (including optional assistant `phase`);
+- reasoning, function-call, function-call-output, custom-tool-call, and custom-tool-call-output items (including optional `namespace` on client tool calls);
+- ordered message, reasoning, function, custom-tool, web-search, file-search, and code-interpreter output data;
 - `queued`, `in_progress`, `completed`, `incomplete`, `failed`, and `cancelled` response states;
 - input, cached-input, output, reasoning, and total token usage;
-- state, streaming, reasoning, text format, tool, include, sampling, metadata, and truncation request controls;
+- state, streaming, reasoning, text format, tool (including native `namespace` tool groups and `custom` tools), include, sampling, metadata, `client_metadata`, `prompt_cache_retention`, and truncation request controls;
 - OpenAI-shaped invalid-request error envelopes.
 
 Golden fixtures pin heterogeneous output ordering, `null` versus present lifecycle fields, response and item identifiers, cached/reasoning token details, string-or-array input, functions, and continuation controls.
@@ -34,6 +34,7 @@ The contract requires `model` and `input` for this gateway. `truncation` accepts
 | Continuation state | Provider-managed, gateway ID mapping | Gateway-managed item replay enabled | Gateway-managed item replay enabled |
 | Reasoning items | Native enabled when the model catalog permits | Unavailable until a lossless mapping exists | Unavailable until a lossless mapping exists |
 | Function tools | Native enabled when the model catalog permits | Translated when the model catalog permits | Unavailable until native tool translation exists |
+| Namespace & custom tools | Native enabled when the model catalog permits | Unavailable | Unavailable |
 | Parallel function calls | Native enabled when the model catalog permits | Translated when the model catalog permits | Unavailable |
 | Responses SSE events | Native SSE translation enabled when the model catalog permits | Translated SSE synthesis enabled when the model catalog permits | Translated SSE synthesis enabled when the model catalog permits |
 | Web search | Disabled pending hosted-tool framework | Disabled | Disabled |

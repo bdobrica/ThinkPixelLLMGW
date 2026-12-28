@@ -13,7 +13,10 @@ const (
 	maxMetadataEntries        = 16
 	maxMetadataKeyLen         = 64
 	maxMetadataValueLen       = 512
-	maxFunctionDescriptionLen = 1024
+	maxClientMetadataEntries  = 64
+	maxClientMetadataKeyLen   = 128
+	maxClientMetadataValueLen = 16384
+	maxFunctionDescriptionLen = 16384
 	maxFunctionSchemaBytes    = 64 << 10
 	maxFunctionSchemaDepth    = 16
 )
@@ -104,6 +107,9 @@ func (r CreateRequest) Validate() error {
 	if r.TopLogprobs != nil && (*r.TopLogprobs < 0 || *r.TopLogprobs > 20) {
 		return invalid("top_logprobs", "invalid_value", "top_logprobs must be between 0 and 20")
 	}
+	if r.PromptCacheRetention != "" && r.PromptCacheRetention != "in_memory" && r.PromptCacheRetention != "24h" {
+		return invalid("prompt_cache_retention", "invalid_value", "prompt_cache_retention must be in_memory or 24h")
+	}
 	if len(r.Metadata) > maxMetadataEntries {
 		return invalid("metadata", "metadata_too_large", "metadata may contain at most %d entries", maxMetadataEntries)
 	}
@@ -115,8 +121,22 @@ func (r CreateRequest) Validate() error {
 			return invalid("metadata."+key, "metadata_value_too_long", "metadata values may contain at most %d characters", maxMetadataValueLen)
 		}
 	}
+	if len(r.ClientMetadata) > maxClientMetadataEntries {
+		return invalid("client_metadata", "client_metadata_too_large", "client_metadata may contain at most %d entries", maxClientMetadataEntries)
+	}
+	for key, value := range r.ClientMetadata {
+		if key == "" {
+			return invalid("client_metadata", "invalid_value", "client_metadata keys must not be empty")
+		}
+		if len(key) > maxClientMetadataKeyLen {
+			return invalid("client_metadata", "client_metadata_key_too_long", "client_metadata keys may contain at most %d characters", maxClientMetadataKeyLen)
+		}
+		if len(value) > maxClientMetadataValueLen {
+			return invalid("client_metadata."+key, "client_metadata_value_too_long", "client_metadata values may contain at most %d characters", maxClientMetadataValueLen)
+		}
+	}
 	for index, tool := range r.Tools {
-		if err := validateTool(index, tool); err != nil {
+		if err := validateTool(fmt.Sprintf("tools[%d]", index), tool, true); err != nil {
 			return err
 		}
 	}
@@ -141,6 +161,9 @@ func validateInputItem(index int, item InputItem) error {
 		if item.Role != "user" && item.Role != "assistant" && item.Role != "system" && item.Role != "developer" {
 			return invalid(param+".role", "invalid_value", "message role must be user, assistant, system, or developer")
 		}
+		if item.Phase != "" && item.Phase != "commentary" && item.Phase != "final_answer" {
+			return invalid(param+".phase", "invalid_value", "message phase must be commentary or final_answer")
+		}
 		if len(item.Content) == 0 || bytes.Equal(item.Content, []byte("null")) {
 			return invalid(param+".content", "missing_required_parameter", "message content is required")
 		}
@@ -154,6 +177,9 @@ func validateInputItem(index int, item InputItem) error {
 		if !functionNamePattern.MatchString(item.Name) {
 			return invalid(param+".name", "invalid_value", "function name must contain only letters, numbers, underscores, or hyphens and be at most 64 characters")
 		}
+		if item.Namespace != "" && !functionNamePattern.MatchString(item.Namespace) {
+			return invalid(param+".namespace", "invalid_value", "namespace must contain only letters, numbers, underscores, or hyphens and be at most 64 characters")
+		}
 		if !json.Valid([]byte(item.Arguments)) {
 			return invalid(param+".arguments", "invalid_json", "function_call arguments must be valid JSON")
 		}
@@ -163,6 +189,23 @@ func validateInputItem(index int, item InputItem) error {
 		}
 		if !json.Valid(item.Output) || bytes.Equal(bytes.TrimSpace(item.Output), []byte("null")) {
 			return invalid(param+".output", "invalid_value", "function_call_output output must be a JSON string or structured JSON value")
+		}
+	case "custom_tool_call":
+		if item.CallID == "" || item.Name == "" {
+			return invalid(param, "missing_required_parameter", "custom_tool_call requires call_id and name")
+		}
+		if !functionNamePattern.MatchString(item.Name) {
+			return invalid(param+".name", "invalid_value", "custom tool name must contain only letters, numbers, underscores, or hyphens and be at most 64 characters")
+		}
+		if item.Namespace != "" && !functionNamePattern.MatchString(item.Namespace) {
+			return invalid(param+".namespace", "invalid_value", "namespace must contain only letters, numbers, underscores, or hyphens and be at most 64 characters")
+		}
+	case "custom_tool_call_output":
+		if item.CallID == "" || len(item.Output) == 0 {
+			return invalid(param, "missing_required_parameter", "custom_tool_call_output requires call_id and output")
+		}
+		if !json.Valid(item.Output) || bytes.Equal(bytes.TrimSpace(item.Output), []byte("null")) {
+			return invalid(param+".output", "invalid_value", "custom_tool_call_output output must be a JSON string or structured JSON value")
 		}
 	case "reasoning":
 		// Summary/encrypted content can both be omitted for provider-managed state.
@@ -208,8 +251,7 @@ func validateMessageContent(param string, content json.RawMessage) error {
 	return nil
 }
 
-func validateTool(index int, tool Tool) error {
-	param := fmt.Sprintf("tools[%d]", index)
+func validateTool(param string, tool Tool, allowNamespace bool) error {
 	switch tool.Type {
 	case "function":
 		if strings.TrimSpace(tool.Name) == "" {
@@ -220,6 +262,12 @@ func validateTool(index int, tool Tool) error {
 		}
 		if len(tool.Description) > maxFunctionDescriptionLen {
 			return invalid(param+".description", "invalid_value", "function description may contain at most %d characters", maxFunctionDescriptionLen)
+		}
+		if len(tool.Tools) > 0 {
+			return invalid(param+".tools", "invalid_value", "function tools do not accept nested tools")
+		}
+		if tool.Format != nil {
+			return invalid(param+".format", "invalid_value", "function tools do not accept custom format")
 		}
 		if tool.Parameters == nil {
 			return invalid(param+".parameters", "missing_required_parameter", "function tool parameters are required")
@@ -239,8 +287,84 @@ func validateTool(index int, tool Tool) error {
 				return err
 			}
 		}
+	case "custom":
+		if strings.TrimSpace(tool.Name) == "" {
+			return invalid(param+".name", "missing_required_parameter", "custom tool name is required")
+		}
+		if !functionNamePattern.MatchString(tool.Name) {
+			return invalid(param+".name", "invalid_value", "custom tool name must contain only letters, numbers, underscores, or hyphens and be at most 64 characters")
+		}
+		if len(tool.Description) > maxFunctionDescriptionLen {
+			return invalid(param+".description", "invalid_value", "custom tool description may contain at most %d characters", maxFunctionDescriptionLen)
+		}
+		if len(tool.Tools) > 0 {
+			return invalid(param+".tools", "invalid_value", "custom tools do not accept nested tools")
+		}
+		if tool.Parameters != nil {
+			return invalid(param+".parameters", "invalid_value", "custom tools do not accept JSON Schema parameters")
+		}
+		if tool.Strict != nil {
+			return invalid(param+".strict", "invalid_value", "custom tools do not accept strict")
+		}
+		if tool.Format != nil {
+			if err := validateCustomToolFormat(param+".format", *tool.Format); err != nil {
+				return err
+			}
+		}
+	case "namespace":
+		if !allowNamespace {
+			return invalid(param+".type", "invalid_value", "nested namespace tools are not supported")
+		}
+		if strings.TrimSpace(tool.Name) == "" {
+			return invalid(param+".name", "missing_required_parameter", "namespace tool name is required")
+		}
+		if !functionNamePattern.MatchString(tool.Name) {
+			return invalid(param+".name", "invalid_value", "namespace name must contain only letters, numbers, underscores, or hyphens and be at most 64 characters")
+		}
+		if strings.TrimSpace(tool.Description) == "" {
+			return invalid(param+".description", "missing_required_parameter", "namespace tool description is required")
+		}
+		if len(tool.Description) > maxFunctionDescriptionLen {
+			return invalid(param+".description", "invalid_value", "namespace description may contain at most %d characters", maxFunctionDescriptionLen)
+		}
+		if tool.Parameters != nil {
+			return invalid(param+".parameters", "invalid_value", "namespace tools do not accept parameters")
+		}
+		if tool.Strict != nil {
+			return invalid(param+".strict", "invalid_value", "namespace tools do not accept strict")
+		}
+		if tool.Format != nil {
+			return invalid(param+".format", "invalid_value", "namespace tools do not accept format")
+		}
+		if tool.DeferLoading != nil {
+			return invalid(param+".defer_loading", "invalid_value", "namespace tools do not accept defer_loading")
+		}
+		if len(tool.Tools) == 0 {
+			return invalid(param+".tools", "empty_array", "namespace tools must contain at least one nested tool")
+		}
+		for childIndex, child := range tool.Tools {
+			childParam := fmt.Sprintf("%s.tools[%d]", param, childIndex)
+			if child.Type != "function" && child.Type != "custom" {
+				return invalid(childParam+".type", "invalid_value", "namespace tools may only contain function or custom tools")
+			}
+			if err := validateTool(childParam, child, false); err != nil {
+				return err
+			}
+		}
 	case "web_search", "web_search_preview", "code_interpreter":
+		if !allowNamespace {
+			return invalid(param+".type", "invalid_value", "hosted tools cannot be nested inside a namespace")
+		}
+		if len(tool.Tools) > 0 {
+			return invalid(param+".tools", "invalid_value", "hosted tools do not accept nested tools")
+		}
 	case "file_search":
+		if !allowNamespace {
+			return invalid(param+".type", "invalid_value", "hosted tools cannot be nested inside a namespace")
+		}
+		if len(tool.Tools) > 0 {
+			return invalid(param+".tools", "invalid_value", "file_search does not accept nested tools")
+		}
 		if len(tool.VectorStoreIDs) == 0 {
 			return invalid(param+".vector_store_ids", "missing_required_parameter", "file_search requires vector_store_ids")
 		}
@@ -250,16 +374,58 @@ func validateTool(index int, tool Tool) error {
 	return nil
 }
 
+func validateCustomToolFormat(param string, format ToolFormat) error {
+	switch format.Type {
+	case "text":
+		if format.Syntax != "" {
+			return invalid(param+".syntax", "invalid_value", "text format does not accept syntax")
+		}
+		if format.Definition != "" {
+			return invalid(param+".definition", "invalid_value", "text format does not accept definition")
+		}
+	case "grammar":
+		if format.Syntax != "lark" && format.Syntax != "regex" {
+			return invalid(param+".syntax", "invalid_value", "grammar format syntax must be lark or regex")
+		}
+		if strings.TrimSpace(format.Definition) == "" {
+			return invalid(param+".definition", "missing_required_parameter", "grammar format requires definition")
+		}
+		if len(format.Definition) > maxFunctionSchemaBytes {
+			return invalid(param+".definition", "invalid_value", "grammar definition may be at most %d bytes", maxFunctionSchemaBytes)
+		}
+	default:
+		return invalid(param+".type", "invalid_value", "custom tool format type must be text or grammar")
+	}
+	return nil
+}
+
+type scopedToolName struct {
+	namespace string
+	name      string
+}
+
 func validateUniqueFunctionNames(tools []Tool) error {
-	seen := make(map[string]struct{}, len(tools))
+	seen := make(map[scopedToolName]struct{}, len(tools))
 	for index, tool := range tools {
-		if tool.Type != "function" {
-			continue
+		switch tool.Type {
+		case "function", "custom":
+			key := scopedToolName{name: tool.Name}
+			if _, exists := seen[key]; exists {
+				return invalid(fmt.Sprintf("tools[%d].name", index), "invalid_value", "function tool names must be unique")
+			}
+			seen[key] = struct{}{}
+		case "namespace":
+			for childIndex, child := range tool.Tools {
+				if child.Type != "function" && child.Type != "custom" {
+					continue
+				}
+				key := scopedToolName{namespace: tool.Name, name: child.Name}
+				if _, exists := seen[key]; exists {
+					return invalid(fmt.Sprintf("tools[%d].tools[%d].name", index, childIndex), "invalid_value", "tool names must be unique within namespace %q", tool.Name)
+				}
+				seen[key] = struct{}{}
+			}
 		}
-		if _, exists := seen[tool.Name]; exists {
-			return invalid(fmt.Sprintf("tools[%d].name", index), "invalid_value", "function tool names must be unique")
-		}
-		seen[tool.Name] = struct{}{}
 	}
 	return nil
 }
@@ -268,10 +434,14 @@ func validateToolChoice(raw json.RawMessage, tools []Tool) error {
 	if len(raw) == 0 {
 		return nil
 	}
-	available := make(map[string]struct{}, len(tools))
+	availableFunctions := make(map[string]struct{}, len(tools))
+	availableCustom := make(map[string]struct{}, len(tools))
 	for _, tool := range tools {
-		if tool.Type == "function" {
-			available[tool.Name] = struct{}{}
+		switch tool.Type {
+		case "function":
+			availableFunctions[tool.Name] = struct{}{}
+		case "custom":
+			availableCustom[tool.Name] = struct{}{}
 		}
 	}
 	var mode string
@@ -307,8 +477,15 @@ func validateToolChoice(raw json.RawMessage, tools []Tool) error {
 		if choice.Name == "" {
 			return invalid("tool_choice.name", "missing_required_parameter", "named function tool_choice requires name")
 		}
-		if _, ok := available[choice.Name]; !ok {
+		if _, ok := availableFunctions[choice.Name]; !ok {
 			return invalid("tool_choice.name", "invalid_value", "tool_choice references an unavailable function")
+		}
+	case "custom":
+		if choice.Name == "" {
+			return invalid("tool_choice.name", "missing_required_parameter", "named custom tool_choice requires name")
+		}
+		if _, ok := availableCustom[choice.Name]; !ok {
+			return invalid("tool_choice.name", "invalid_value", "tool_choice references an unavailable custom tool")
 		}
 	case "allowed_tools":
 		if choice.Mode != "auto" && choice.Mode != "required" {
@@ -319,16 +496,23 @@ func validateToolChoice(raw json.RawMessage, tools []Tool) error {
 		}
 		seen := map[string]struct{}{}
 		for index, tool := range choice.Tools {
-			if tool.Type != "function" {
-				return invalid(fmt.Sprintf("tool_choice.tools[%d].type", index), "unsupported_tool", "only function tools are enabled")
+			switch tool.Type {
+			case "function":
+				if _, ok := availableFunctions[tool.Name]; !ok {
+					return invalid(fmt.Sprintf("tool_choice.tools[%d].name", index), "invalid_value", "allowed_tools references an unavailable function")
+				}
+			case "custom":
+				if _, ok := availableCustom[tool.Name]; !ok {
+					return invalid(fmt.Sprintf("tool_choice.tools[%d].name", index), "invalid_value", "allowed_tools references an unavailable custom tool")
+				}
+			default:
+				return invalid(fmt.Sprintf("tool_choice.tools[%d].type", index), "unsupported_tool", "only function and custom tools are enabled")
 			}
-			if _, ok := available[tool.Name]; !ok {
-				return invalid(fmt.Sprintf("tool_choice.tools[%d].name", index), "invalid_value", "allowed_tools references an unavailable function")
-			}
-			if _, duplicate := seen[tool.Name]; duplicate {
+			key := tool.Type + ":" + tool.Name
+			if _, duplicate := seen[key]; duplicate {
 				return invalid(fmt.Sprintf("tool_choice.tools[%d].name", index), "invalid_value", "allowed_tools entries must be unique")
 			}
-			seen[tool.Name] = struct{}{}
+			seen[key] = struct{}{}
 		}
 	default:
 		return invalid("tool_choice.type", "invalid_value", "unsupported tool_choice type")

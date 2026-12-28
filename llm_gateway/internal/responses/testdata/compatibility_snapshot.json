@@ -15,7 +15,7 @@
     "vertexai": "translated_streaming",
     "bedrock": "translated_streaming"
   },
-  "output_item_types": ["reasoning", "message", "function_call"],
+  "output_item_types": ["reasoning", "message", "function_call", "custom_tool_call"],
   "advertised_stream_events": [
     "response.created",
     "response.queued",
@@ -35,6 +35,8 @@
     "response.refusal.done",
     "response.function_call_arguments.delta",
     "response.function_call_arguments.done",
+    "response.custom_tool_call_input.delta",
+    "response.custom_tool_call_input.done",
     "response.reasoning_summary_part.added",
     "response.reasoning_summary_part.done",
     "response.reasoning_summary_text.delta",

@@ -181,6 +181,13 @@ func (s *SSEWriter) validate(event StreamEvent) error {
 		if _, err := s.openItem(value.ItemID, value.OutputIndex); err != nil {
 			return err
 		}
+	case *CustomToolCallInputEvent:
+		if typeName != EventCustomToolCallInputDelta && typeName != EventCustomToolCallInputDone {
+			return fmt.Errorf("event type %s does not match custom tool input payload", typeName)
+		}
+		if _, err := s.openItem(value.ItemID, value.OutputIndex); err != nil {
+			return err
+		}
 	case *ReasoningSummaryPartEvent:
 		if typeName != EventReasoningSummaryPartAdded && typeName != EventReasoningSummaryPartDone {
 			return fmt.Errorf("event type %s does not match reasoning summary part payload", typeName)
@@ -281,6 +288,8 @@ func setEventSequence(event StreamEvent, sequence int64) {
 	case *OutputTextAnnotationEvent:
 		value.SequenceNumberValue = sequence
 	case *FunctionArgumentsEvent:
+		value.SequenceNumberValue = sequence
+	case *CustomToolCallInputEvent:
 		value.SequenceNumberValue = sequence
 	case *ReasoningSummaryPartEvent:
 		value.SequenceNumberValue = sequence
