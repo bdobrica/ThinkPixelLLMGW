@@ -110,6 +110,16 @@ func NewDB(cfg DBConfig) (*DB, error) {
 	return db, nil
 }
 
+// NewDBWithSQLX wraps an existing sqlx.DB with initialized caches.
+func NewDBWithSQLX(conn *sqlx.DB) *DB {
+	defaults := DefaultDBConfig()
+	return &DB{
+		conn:        conn,
+		apiKeyCache: NewLRUCache(defaults.APIKeyCacheSize, defaults.APIKeyCacheTTL),
+		modelCache:  NewLRUCache(defaults.ModelCacheSize, defaults.ModelCacheTTL),
+	}
+}
+
 // Close closes the database connection and clears caches
 func (db *DB) Close() error {
 	db.apiKeyCache.Clear()

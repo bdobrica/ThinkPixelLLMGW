@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"llm_gateway/internal/models"
 	"llm_gateway/internal/storage"
 	"llm_gateway/internal/utils"
 
@@ -300,21 +301,7 @@ func (r *ProviderRegistry) Reload(ctx context.Context) error {
 	}
 
 	// Map models to providers
-	for _, model := range models {
-		// Find which provider(s) support this model by matching litellm_provider
-		for _, dbProvider := range dbProviders {
-			if !dbProvider.Enabled {
-				continue
-			}
-
-			// Simple heuristic: match provider type to provider_id
-			// In production, you might have a more sophisticated mapping
-			if matchesLiteLLMProvider(dbProvider.ProviderType, model.ProviderID) {
-				newModelToProvider[model.ModelName] = dbProvider.ID.String()
-				break // Use first matching provider
-			}
-		}
-	}
+	newModelToProvider = mapModelsToProviders(models, dbProviders)
 
 	// Map aliases to providers and models
 	for _, alias := range aliases {
@@ -412,19 +399,96 @@ func (r *ProviderRegistry) reloadLoop() {
 	}
 }
 
-// matchesLiteLLMProvider checks if a provider type matches a litellm provider string
-func matchesLiteLLMProvider(providerType, liteLLMProvider string) bool {
-	// Simple mapping - you can expand this based on your needs
+// MatchesModelProvider checks whether a model's stored provider_id belongs to
+// or is compatible with a specific provider instance.
+//
+// Models created via the admin API store the provider's UUID in provider_id,
+// while seeded or catalog-imported models may store a provider type string
+// such as "openai", "vertex_ai", or "bedrock". A UUID-bound model matches only
+// that exact provider instance; a type-bound model matches any provider of a
+// compatible type.
+func MatchesModelProvider(providerID, providerType, modelProviderID string) bool {
+	if modelProviderID == "" {
+		return false
+	}
+	if modelProviderID == providerID {
+		return true
+	}
+	if _, err := uuid.Parse(modelProviderID); err == nil {
+		return false
+	}
+	return matchesLiteLLMProvider(providerType, modelProviderID)
+}
+
+// ModelProviderIDsForProvider returns all models.provider_id values that
+// associate a model with the given provider instance (its UUID and any
+// legacy/catalog provider type identifiers).
+func ModelProviderIDsForProvider(providerID, providerType string) []string {
+	ids := make([]string, 0, 3)
+	if providerID != "" {
+		ids = append(ids, providerID)
+	}
+	for _, alias := range liteLLMProviderAliases(providerType) {
+		if alias != "" && !slices.Contains(ids, alias) {
+			ids = append(ids, alias)
+		}
+	}
+	return ids
+}
+
+func mapModelsToProviders(catalogModels []*models.Model, dbProviders []*models.Provider) map[string]string {
+	modelToProvider := make(map[string]string, len(catalogModels))
+	enabledByID := make(map[string]*models.Provider, len(dbProviders))
+	enabledProviders := make([]*models.Provider, 0, len(dbProviders))
+
+	for _, dbProvider := range dbProviders {
+		if !dbProvider.Enabled {
+			continue
+		}
+		enabledByID[dbProvider.ID.String()] = dbProvider
+		enabledProviders = append(enabledProviders, dbProvider)
+	}
+
+	for _, model := range catalogModels {
+		if dbProvider, ok := enabledByID[model.ProviderID]; ok {
+			modelToProvider[model.ModelName] = dbProvider.ID.String()
+			continue
+		}
+		// A model pinned to a specific provider UUID (e.g., a disabled or deleted
+		// provider) must not silently fall back to a different provider instance.
+		if _, err := uuid.Parse(model.ProviderID); err == nil {
+			continue
+		}
+		for _, dbProvider := range enabledProviders {
+			if matchesLiteLLMProvider(dbProvider.ProviderType, model.ProviderID) {
+				modelToProvider[model.ModelName] = dbProvider.ID.String()
+				break
+			}
+		}
+	}
+
+	return modelToProvider
+}
+
+func liteLLMProviderAliases(providerType string) []string {
 	switch providerType {
 	case "openai":
-		return liteLLMProvider == "openai"
+		return []string{"openai"}
 	case "vertexai":
-		return liteLLMProvider == "vertex_ai" || liteLLMProvider == "vertexai"
+		return []string{"vertexai", "vertex_ai"}
 	case "bedrock":
-		return liteLLMProvider == "bedrock" || liteLLMProvider == "aws_bedrock"
+		return []string{"bedrock", "aws_bedrock"}
 	default:
-		return providerType == liteLLMProvider
+		if providerType == "" {
+			return nil
+		}
+		return []string{providerType}
 	}
+}
+
+// matchesLiteLLMProvider checks if a provider type matches a litellm provider string
+func matchesLiteLLMProvider(providerType, liteLLMProvider string) bool {
+	return slices.Contains(liteLLMProviderAliases(providerType), liteLLMProvider)
 }
 
 func (r *ProviderRegistry) retireProviders(providers []*managedProvider) {

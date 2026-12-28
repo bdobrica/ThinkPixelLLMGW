@@ -218,7 +218,7 @@ func (h *AdminProvidersHandler) List(w http.ResponseWriter, r *http.Request) {
 
 	responses := make([]ProviderResponse, 0, len(result.Providers))
 	for _, p := range result.Providers {
-		models, _ := modelRepo.GetByProvider(r.Context(), p.ID.String())
+		models, _ := modelRepo.GetByProviderIDs(r.Context(), providers.ModelProviderIDsForProvider(p.ID.String(), p.ProviderType))
 		modelCount := len(models)
 
 		var config map[string]interface{}
@@ -279,7 +279,7 @@ func (h *AdminProvidersHandler) GetByID(w http.ResponseWriter, r *http.Request) 
 
 	// Get associated models
 	modelRepo := storage.NewModelRepository(h.db)
-	models, _ := modelRepo.GetByProvider(r.Context(), providerID.String())
+	models, _ := modelRepo.GetByProviderIDs(r.Context(), providers.ModelProviderIDsForProvider(provider.ID.String(), provider.ProviderType))
 
 	modelInfos := make([]ModelInfo, 0, len(models))
 	for _, m := range models {

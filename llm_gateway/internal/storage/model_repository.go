@@ -96,7 +96,7 @@ func (r *ModelRepository) GetByName(ctx context.Context, name string) (*models.M
 func (r *ModelRepository) getByAlias(ctx context.Context, alias string) (*models.Model, error) {
 	query := `
 		SELECT 
-			m.id, m.model_name, m.provider_id, m.source, m.version, m.deprecation_date, m.is_deprecated,
+			m.id, m.model_name, m.provider_id, m.source, COALESCE(m.version, '') AS version, m.deprecation_date, m.is_deprecated,
 			m.supported_regions, m.supported_resolutions,
 			m.supports_assistant_prefill, m.supports_audio_input, m.supports_audio_output,
 			m.supports_computer_use, m.supports_embedding_image_input, m.supports_function_calling,
@@ -266,6 +266,17 @@ func (r *ModelRepository) GetByID(ctx context.Context, id uuid.UUID) (*models.Mo
 
 // GetByProvider retrieves all models for a provider
 func (r *ModelRepository) GetByProvider(ctx context.Context, providerID string) ([]*models.Model, error) {
+	return r.GetByProviderIDs(ctx, []string{providerID})
+}
+
+// GetByProviderIDs retrieves all models whose provider_id matches any of the
+// supplied identifiers (for example a provider UUID plus legacy provider type
+// aliases).
+func (r *ModelRepository) GetByProviderIDs(ctx context.Context, providerIDs []string) ([]*models.Model, error) {
+	if len(providerIDs) == 0 {
+		return []*models.Model{}, nil
+	}
+
 	query := `
 		SELECT 
 			id, model_name, provider_id, source, COALESCE(version, '') AS version, deprecation_date, is_deprecated,
@@ -295,12 +306,18 @@ func (r *ModelRepository) GetByProvider(ctx context.Context, providerID string) 
 			metadata_schema_version, metadata,
 			created_at, updated_at
 		FROM models
-		WHERE provider_id = $1
+		WHERE provider_id IN (?)
 		ORDER BY model_name
 	`
 
+	inQuery, args, err := sqlx.In(query, providerIDs)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build models by provider query: %w", err)
+	}
+	inQuery = r.db.conn.Rebind(inQuery)
+
 	var modelsList []*models.Model
-	err := r.db.conn.SelectContext(ctx, &modelsList, query, providerID)
+	err = r.db.conn.SelectContext(ctx, &modelsList, inQuery, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get models by provider: %w", err)
 	}
