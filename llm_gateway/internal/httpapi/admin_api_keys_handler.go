@@ -253,17 +253,11 @@ func (h *AdminAPIKeysHandler) List(w http.ResponseWriter, r *http.Request) {
 func (h *AdminAPIKeysHandler) GetByID(w http.ResponseWriter, r *http.Request) {
 	// Extract key ID from URL path
 	pathParts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-	if len(pathParts) < 3 {
+	if len(pathParts) != 3 {
 		utils.RespondWithError(w, http.StatusBadRequest, "Invalid API key ID")
 		return
 	}
 	keyIDStr := pathParts[2]
-
-	// Handle regenerate endpoint
-	if len(pathParts) == 4 && pathParts[3] == "regenerate" {
-		h.Regenerate(w, r)
-		return
-	}
 
 	keyID, err := uuid.Parse(keyIDStr)
 	if err != nil {
@@ -430,7 +424,7 @@ func (h *AdminAPIKeysHandler) Delete(w http.ResponseWriter, r *http.Request) {
 func (h *AdminAPIKeysHandler) Regenerate(w http.ResponseWriter, r *http.Request) {
 	// Extract key ID from URL path
 	pathParts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
-	if len(pathParts) < 4 {
+	if len(pathParts) != 4 || pathParts[3] != "regenerate" {
 		utils.RespondWithError(w, http.StatusBadRequest, "Invalid API key ID")
 		return
 	}

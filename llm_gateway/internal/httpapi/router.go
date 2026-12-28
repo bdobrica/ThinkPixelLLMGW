@@ -440,9 +440,13 @@ func registerRoutes(mux *http.ServeMux, deps *Dependencies, cfg *config.Config) 
 
 	// API Key detail endpoints with ID
 	mux.Handle("/admin/keys/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Check if this is a regenerate request
-		if strings.HasSuffix(r.URL.Path, "/regenerate") && r.Method == http.MethodPost {
-			// Regenerate API key - admin role required
+		// Regenerate is a state-changing admin action and only accepts POST.
+		if strings.HasSuffix(r.URL.Path, "/regenerate") {
+			if r.Method != http.MethodPost {
+				w.Header().Set("Allow", http.MethodPost)
+				utils.RespondWithError(w, http.StatusMethodNotAllowed, "Method not allowed")
+				return
+			}
 			adminMiddleware(http.HandlerFunc(adminAPIKeysHandler.Regenerate)).ServeHTTP(w, r)
 			return
 		}
