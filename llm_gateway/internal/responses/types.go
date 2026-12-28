@@ -232,7 +232,7 @@ type ToolFormat struct {
 type Tool struct {
 	Type              string          `json:"type"`
 	Name              string          `json:"name,omitempty"`
-	Description       string          `json:"description,omitempty"`
+	Description       *string         `json:"description,omitempty"`
 	Parameters        map[string]any  `json:"parameters,omitempty"`
 	Strict            *bool           `json:"strict,omitempty"`
 	DeferLoading      *bool           `json:"defer_loading,omitempty"`

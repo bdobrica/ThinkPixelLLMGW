@@ -316,7 +316,7 @@ func TestCreateNativeForwardsReasoningContextAndAdditionalTools(t *testing.T) {
 				"tools": [{
 					"type": "namespace",
 					"name": "probe",
-					"description": "Synthetic tools",
+					"description": "",
 					"tools": [{
 						"type": "function",
 						"name": "echo",
@@ -362,6 +362,10 @@ func TestCreateNativeForwardsReasoningContextAndAdditionalTools(t *testing.T) {
 	atTools, _ := atItem["tools"].([]any)
 	if atItem["type"] != "additional_tools" || atItem["role"] != "developer" || len(atTools) != 1 {
 		t.Fatalf("additional_tools item was not forwarded intact: %s", transport.payload)
+	}
+	nsTool, _ := atTools[0].(map[string]any)
+	if desc, ok := nsTool["description"]; !ok || desc != "" {
+		t.Fatalf("empty namespace description was dropped before upstream forwarding: %s", transport.payload)
 	}
 	if res.Reasoning == nil || res.Reasoning.Context != "all_turns" {
 		t.Fatalf("reasoning.context not preserved on response: %#v", res.Reasoning)

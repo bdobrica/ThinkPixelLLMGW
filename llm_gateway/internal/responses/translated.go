@@ -808,8 +808,8 @@ func translateToolsAndChoice(tools []Tool, rawChoice json.RawMessage) ([]any, an
 			"name":       tool.Name,
 			"parameters": tool.Parameters,
 		}
-		if tool.Description != "" {
-			fn["description"] = tool.Description
+		if tool.Description != nil && *tool.Description != "" {
+			fn["description"] = *tool.Description
 		}
 		if tool.Strict != nil {
 			fn["strict"] = *tool.Strict

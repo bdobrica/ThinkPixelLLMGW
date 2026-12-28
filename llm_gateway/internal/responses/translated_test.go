@@ -444,7 +444,7 @@ func TestCreateTranslatedIgnoresClientMetadataAndRejectsNamespaceTools(t *testin
 			Tools: []Tool{{
 				Type:        "namespace",
 				Name:        "mcp",
-				Description: "MCP",
+				Description: stringPointer("MCP"),
 				Tools:       []Tool{{Type: "function", Name: "echo", Parameters: map[string]any{"type": "object"}}},
 			}},
 		},

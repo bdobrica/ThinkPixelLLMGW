@@ -318,7 +318,7 @@ func TestDecodeCreateRequestSupportsCodexAdditionalToolsAndReasoningContext(t *t
 				"tools": [{
 					"type": "namespace",
 					"name": "probe",
-					"description": "Synthetic tools for wire validation",
+					"description": "",
 					"tools": [
 						{
 							"type": "custom",
@@ -372,6 +372,11 @@ func TestDecodeCreateRequestSupportsCodexAdditionalToolsAndReasoningContext(t *t
 		t.Fatalf("unmarshal round-trip failed: %v", err)
 	}
 	items := roundTrip["input"].([]any)
+	firstItem := items[0].(map[string]any)
+	firstTool := firstItem["tools"].([]any)[0].(map[string]any)
+	if desc, hasDesc := firstTool["description"]; !hasDesc || desc != "" {
+		t.Fatalf("empty namespace description was not preserved during marshal: %s", encoded)
+	}
 	emptyItem := items[1].(map[string]any)
 	if _, hasTools := emptyItem["tools"]; !hasTools {
 		t.Fatalf("empty additional_tools.tools was omitted during marshal: %s", encoded)

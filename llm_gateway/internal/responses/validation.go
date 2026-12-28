@@ -288,7 +288,7 @@ func validateTool(param string, tool Tool, allowNamespace bool) error {
 		if !functionNamePattern.MatchString(tool.Name) {
 			return invalid(param+".name", "invalid_value", "function name must contain only letters, numbers, underscores, or hyphens and be at most 64 characters")
 		}
-		if len(tool.Description) > maxFunctionDescriptionLen {
+		if tool.Description != nil && len(*tool.Description) > maxFunctionDescriptionLen {
 			return invalid(param+".description", "invalid_value", "function description may contain at most %d characters", maxFunctionDescriptionLen)
 		}
 		if len(tool.Tools) > 0 {
@@ -322,7 +322,7 @@ func validateTool(param string, tool Tool, allowNamespace bool) error {
 		if !functionNamePattern.MatchString(tool.Name) {
 			return invalid(param+".name", "invalid_value", "custom tool name must contain only letters, numbers, underscores, or hyphens and be at most 64 characters")
 		}
-		if len(tool.Description) > maxFunctionDescriptionLen {
+		if tool.Description != nil && len(*tool.Description) > maxFunctionDescriptionLen {
 			return invalid(param+".description", "invalid_value", "custom tool description may contain at most %d characters", maxFunctionDescriptionLen)
 		}
 		if len(tool.Tools) > 0 {
@@ -349,10 +349,10 @@ func validateTool(param string, tool Tool, allowNamespace bool) error {
 		if !functionNamePattern.MatchString(tool.Name) {
 			return invalid(param+".name", "invalid_value", "namespace name must contain only letters, numbers, underscores, or hyphens and be at most 64 characters")
 		}
-		if strings.TrimSpace(tool.Description) == "" {
+		if tool.Description == nil {
 			return invalid(param+".description", "missing_required_parameter", "namespace tool description is required")
 		}
-		if len(tool.Description) > maxFunctionDescriptionLen {
+		if len(*tool.Description) > maxFunctionDescriptionLen {
 			return invalid(param+".description", "invalid_value", "namespace description may contain at most %d characters", maxFunctionDescriptionLen)
 		}
 		if tool.Parameters != nil {
