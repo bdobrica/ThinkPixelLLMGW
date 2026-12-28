@@ -75,7 +75,7 @@ The adapter translates OpenAI system/developer, user, and assistant text message
 
 ## Live provider qualification
 
-The default tests use deterministic local cloud fakes and require no provider credentials. To make one small, potentially billable smoke request per configured provider, set `OPENAI_API_KEY` (optionally `OPENAI_TEST_MODEL`, default `gpt-4o-mini`), `VERTEX_TEST_PROJECT_ID` and `VERTEX_TEST_MODEL` (optionally `VERTEX_TEST_LOCATION`) with ADC configured, and `BEDROCK_TEST_MODEL` (optionally `BEDROCK_TEST_REGION`) with AWS SDK credentials configured, then run:
+The default tests use deterministic local cloud fakes and require no provider credentials. To make one small, potentially billable smoke request per configured provider, set `OPENAI_API_KEY` (optionally `OPENAI_TEST_MODEL`, default `gpt-6-luna`), `VERTEX_TEST_PROJECT_ID` and `VERTEX_TEST_MODEL` (optionally `VERTEX_TEST_LOCATION`) with ADC configured, and `BEDROCK_TEST_MODEL` (optionally `BEDROCK_TEST_REGION`) with AWS SDK credentials configured, then run:
 
 ```bash
 cd llm_gateway

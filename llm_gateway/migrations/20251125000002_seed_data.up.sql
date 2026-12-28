@@ -25,7 +25,7 @@ INSERT INTO api_keys (
     '66666666-6666-6666-6666-666666666666',
     'Demo Development Key',
     '367fe8933ad8bba8f7ff02c047bcb5c00a4fff3ad6e82fef2bf4ee0c850d7c36', -- SHA-256 of 'demo-key-12345'
-    ARRAY['gpt-4o', 'gpt-4o-mini', 'o1', 'o1-mini'],
+    ARRAY['gpt-6-luna', 'gpt-4o', 'gpt-4o-mini', 'o1', 'o1-mini'],
     60,
     100.00,
     true
@@ -72,6 +72,28 @@ INSERT INTO models (
      128000, 128000, 65536,
      'USD', 'v1');
 
+INSERT INTO models (
+    id, model_name, provider_id, source, version,
+    supports_text_input, supports_text_output,
+    supports_image_input, supports_vision,
+    supports_function_calling, supports_streaming_output,
+    supports_prompt_caching, supports_reasoning,
+    supports_response_schema, supports_json_output,
+    max_tokens, max_input_tokens, max_output_tokens,
+    max_context_window_tokens,
+    currency, pricing_component_schema_version
+) VALUES
+    -- GPT-6 Luna (default cost-effective OpenAI model)
+    ('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'gpt-6-luna', 'openai', 'openai', NULL,
+     true, true,
+     true, true,
+     true, true,
+     true, true,
+     true, true,
+     1050000, 922000, 128000,
+     1050000,
+     'USD', 'v1');
+
 -- ============================================================================
 -- Seed: Pricing Components for Demo Models
 -- ============================================================================
@@ -87,7 +109,11 @@ INSERT INTO pricing_components (model_id, code, direction, modality, unit, price
     ('44444444-4444-4444-4444-444444444444', 'output_tokens', 'output', 'text', 'token', 0.00006),     -- $60.00 per 1M tokens
     -- o1-mini pricing
     ('55555555-5555-5555-5555-555555555555', 'input_tokens', 'input', 'text', 'token', 0.000003),     -- $3.00 per 1M tokens
-    ('55555555-5555-5555-5555-555555555555', 'output_tokens', 'output', 'text', 'token', 0.000012);    -- $12.00 per 1M tokens
+    ('55555555-5555-5555-5555-555555555555', 'output_tokens', 'output', 'text', 'token', 0.000012),    -- $12.00 per 1M tokens
+    -- GPT-6 Luna pricing (standard tier)
+    ('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'input_tokens', 'input', 'text', 'token', 0.0000001),     -- $0.10 per 1M tokens
+    ('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'cached_input_tokens', 'cache', 'text', 'token', 0.00000001), -- $0.01 per 1M tokens
+    ('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'output_tokens', 'output', 'text', 'token', 0.0000005);   -- $0.50 per 1M tokens
 
 -- ============================================================================
 -- Seed: Demo Model Aliases

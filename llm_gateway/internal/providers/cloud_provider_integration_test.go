@@ -25,7 +25,7 @@ func TestOpenAILiveChat(t *testing.T) {
 	defer provider.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	response, err := provider.Chat(ctx, ChatRequest{Model: envOrDefault("OPENAI_TEST_MODEL", "gpt-4o-mini"), Payload: liveSmokePayload()})
+	response, err := provider.Chat(ctx, ChatRequest{Model: envOrDefault("OPENAI_TEST_MODEL", "gpt-6-luna"), Payload: openAILiveSmokePayload()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,6 +81,10 @@ func TestBedrockLiveChat(t *testing.T) {
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		t.Fatalf("Bedrock status=%d body=%s", response.StatusCode, response.Body)
 	}
+}
+
+func openAILiveSmokePayload() map[string]any {
+	return map[string]any{"messages": []any{map[string]any{"role": "user", "content": "Reply with the single word OK."}}, "max_completion_tokens": 16}
 }
 
 func liveSmokePayload() map[string]any {

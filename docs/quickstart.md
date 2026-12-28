@@ -83,7 +83,7 @@ curl --fail-with-body http://localhost:8080/v1/chat/completions \
   -H 'Authorization: Bearer demo-key-12345' \
   -H 'Content-Type: application/json' \
   --data '{
-    "model": "gpt-4o-mini",
+    "model": "gpt-6-luna",
     "messages": [{"role": "user", "content": "Reply with hello."}]
   }'
 ```

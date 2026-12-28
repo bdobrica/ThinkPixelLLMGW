@@ -137,7 +137,7 @@ Creates the core tables:
 
 Adds development seed data:
 - Sample provider (OpenAI)
-- Popular models (GPT-4o, GPT-4o-mini, o1, o1-mini)
+- Popular models (gpt-6-luna, GPT-4o, GPT-4o-mini, o1, o1-mini)
 - Model aliases with tags
 - Demo API key with tags
 
