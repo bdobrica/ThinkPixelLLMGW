@@ -383,15 +383,22 @@ func runResponsesMaintenance(ctx context.Context, store *responses.Store, done c
 }
 
 func registerRoutes(mux *http.ServeMux, deps *Dependencies, cfg *config.Config) {
-	// OpenAI-compatible proxy endpoint - protected with API key middleware
-	apiKeyMiddleware := middleware.APIKeyMiddleware(deps.APIKeys)
-	mux.Handle("/v1/chat/completions", apiKeyMiddleware(http.HandlerFunc(deps.handleChat)))
-	if cfg.Responses.Enabled {
-		mux.Handle("/v1/responses", apiKeyMiddleware(http.HandlerFunc(deps.handleResponses)))
-		mux.Handle("/v1/responses/", apiKeyMiddleware(http.HandlerFunc(deps.handleResponseResource)))
+	logRequest := func(next http.Handler) http.Handler {
+		if deps.RequestLogger == nil {
+			return next
+		}
+		return deps.RequestLogger.Middleware(next)
 	}
 
-	// Health check endpoint - public
+	// OpenAI-compatible proxy endpoint - protected with API key middleware
+	apiKeyMiddleware := middleware.APIKeyMiddleware(deps.APIKeys)
+	mux.Handle("/v1/chat/completions", logRequest(apiKeyMiddleware(http.HandlerFunc(deps.handleChat))))
+	if cfg.Responses.Enabled {
+		mux.Handle("/v1/responses", logRequest(apiKeyMiddleware(http.HandlerFunc(deps.handleResponses))))
+		mux.Handle("/v1/responses/", logRequest(apiKeyMiddleware(http.HandlerFunc(deps.handleResponseResource))))
+	}
+
+	// Health check endpoint - public (intentionally excluded from request audit log)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("OK"))
@@ -403,19 +410,19 @@ func registerRoutes(mux *http.ServeMux, deps *Dependencies, cfg *config.Config) 
 
 	// Admin authentication endpoints - public (no middleware)
 	adminAuthHandler := NewAdminAuthHandler(deps.AdminStore, cfg)
-	mux.HandleFunc("/admin/auth/login", adminAuthHandler.Login)
-	mux.HandleFunc("/admin/auth/token", adminAuthHandler.TokenAuth)
+	mux.Handle("/admin/auth/login", logRequest(http.HandlerFunc(adminAuthHandler.Login)))
+	mux.Handle("/admin/auth/token", logRequest(http.HandlerFunc(adminAuthHandler.TokenAuth)))
 
 	// Current authenticated administrator endpoint.
 	adminJWT := middleware.AdminJWTMiddleware(cfg)
-	mux.Handle("/admin/me", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("/admin/me", logRequest(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
 			utils.RespondWithError(w, http.StatusMethodNotAllowed, "Method not allowed")
 			return
 		}
 		adminJWT(http.HandlerFunc(adminAuthHandler.CurrentAdmin)).ServeHTTP(w, r)
-	}))
+	})))
 
 	// Admin management endpoints - protected with AdminJWTMiddleware
 	// Require at least "viewer" role
@@ -425,7 +432,7 @@ func registerRoutes(mux *http.ServeMux, deps *Dependencies, cfg *config.Config) 
 
 	// API Key management endpoints
 	adminAPIKeysHandler := NewAdminAPIKeysHandler(deps.DB)
-	mux.Handle("/admin/keys", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("/admin/keys", logRequest(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
 			// List API keys - viewer role sufficient
@@ -436,10 +443,10 @@ func registerRoutes(mux *http.ServeMux, deps *Dependencies, cfg *config.Config) 
 		default:
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		}
-	}))
+	})))
 
 	// API Key detail endpoints with ID
-	mux.Handle("/admin/keys/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("/admin/keys/", logRequest(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Regenerate is a state-changing admin action and only accepts POST.
 		if strings.HasSuffix(r.URL.Path, "/regenerate") {
 			if r.Method != http.MethodPost {
@@ -464,11 +471,11 @@ func registerRoutes(mux *http.ServeMux, deps *Dependencies, cfg *config.Config) 
 		default:
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		}
-	}))
+	})))
 
 	// Provider management endpoints
 	adminProvidersHandler := NewAdminProvidersHandler(deps.DB, deps.Encryption, deps.Providers)
-	mux.Handle("/admin/providers", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("/admin/providers", logRequest(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
 			// List providers - viewer role sufficient
@@ -479,10 +486,10 @@ func registerRoutes(mux *http.ServeMux, deps *Dependencies, cfg *config.Config) 
 		default:
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		}
-	}))
+	})))
 
 	// Provider detail endpoints with ID
-	mux.Handle("/admin/providers/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("/admin/providers/", logRequest(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
 			// Get provider details - viewer role sufficient
@@ -496,15 +503,15 @@ func registerRoutes(mux *http.ServeMux, deps *Dependencies, cfg *config.Config) 
 		default:
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		}
-	}))
+	})))
 
 	// Model management endpoints
 	adminModelsHandler := NewAdminModelsHandler(deps.DB, deps.Providers)
 	adminUsageHandler := NewAdminUsageHandler(deps.DB)
-	mux.Handle("/admin/usage", viewerMiddleware(http.HandlerFunc(adminUsageHandler.List)))
-	mux.Handle("/admin/billing/monthly", viewerMiddleware(http.HandlerFunc(adminUsageHandler.Monthly)))
-	mux.Handle("/admin/dashboard", viewerMiddleware(http.HandlerFunc(adminUsageHandler.Dashboard)))
-	mux.Handle("/admin/models", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("/admin/usage", logRequest(viewerMiddleware(http.HandlerFunc(adminUsageHandler.List))))
+	mux.Handle("/admin/billing/monthly", logRequest(viewerMiddleware(http.HandlerFunc(adminUsageHandler.Monthly))))
+	mux.Handle("/admin/dashboard", logRequest(viewerMiddleware(http.HandlerFunc(adminUsageHandler.Dashboard))))
+	mux.Handle("/admin/models", logRequest(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
 			// List models - viewer role sufficient
@@ -515,10 +522,10 @@ func registerRoutes(mux *http.ServeMux, deps *Dependencies, cfg *config.Config) 
 		default:
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		}
-	}))
+	})))
 
 	// Model detail endpoints with ID
-	mux.Handle("/admin/models/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("/admin/models/", logRequest(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
 			// Get model details - viewer role sufficient
@@ -532,11 +539,11 @@ func registerRoutes(mux *http.ServeMux, deps *Dependencies, cfg *config.Config) 
 		default:
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		}
-	}))
+	})))
 
 	// Model Alias management endpoints
 	adminAliasesHandler := NewAdminAliasesHandler(deps.DB, deps.Providers)
-	mux.Handle("/admin/aliases", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("/admin/aliases", logRequest(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
 			// List aliases - viewer role sufficient
@@ -547,10 +554,10 @@ func registerRoutes(mux *http.ServeMux, deps *Dependencies, cfg *config.Config) 
 		default:
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		}
-	}))
+	})))
 
 	// Alias detail endpoints with ID
-	mux.Handle("/admin/aliases/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("/admin/aliases/", logRequest(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
 		case http.MethodGet:
 			// Get alias details - viewer role sufficient
@@ -564,7 +571,7 @@ func registerRoutes(mux *http.ServeMux, deps *Dependencies, cfg *config.Config) 
 		default:
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		}
-	}))
+	})))
 }
 
 func bearerTokenAuth(token string, next http.Handler) http.Handler {

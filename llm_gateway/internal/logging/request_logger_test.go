@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -468,5 +469,121 @@ func TestPeriodicFlush(t *testing.T) {
 
 	if bytes.Contains(content, []byte("periodic flush")) {
 		t.Error("Log content should not contain raw body data")
+	}
+}
+
+type trackingReadCloser struct {
+	reader io.Reader
+	reads  int
+	closed bool
+}
+
+func (r *trackingReadCloser) Read(p []byte) (int, error) {
+	r.reads++
+	return r.reader.Read(p)
+}
+
+func (r *trackingReadCloser) Close() error {
+	r.closed = true
+	return nil
+}
+
+func TestLogRequestNoneModeDoesNotReadBody(t *testing.T) {
+	fileTemplate := filepath.Join(t.TempDir(), "test-%s.jsonl")
+	logger, err := NewLoggerWithPrivacy(fileTemplate, 10*1024, 5, 100, 50*time.Millisecond, NewPrivacyPolicy("none", 4096, 1, nil))
+	if err != nil {
+		t.Fatalf("NewLoggerWithPrivacy: %v", err)
+	}
+
+	body := &trackingReadCloser{reader: strings.NewReader(`{"secret":"untouched"}`)}
+	req, err := http.NewRequest(http.MethodPost, "http://example.com/v1/chat/completions", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger.LogRequest(req)
+	logger.Shutdown()
+
+	if body.reads != 0 || body.closed {
+		t.Fatalf("none mode read or closed body: reads=%d closed=%v", body.reads, body.closed)
+	}
+	data, err := io.ReadAll(req.Body)
+	if err != nil || string(data) != `{"secret":"untouched"}` {
+		t.Fatalf("downstream body = %q, err = %v", string(data), err)
+	}
+}
+
+func TestLogRequestOversizedBodyPreservesStreamWithoutFullBuffer(t *testing.T) {
+	fileTemplate := filepath.Join(t.TempDir(), "test-%s.jsonl")
+	logger, err := NewLogger(fileTemplate, 10*1024, 5, 100, 50*time.Millisecond)
+	if err != nil {
+		t.Fatalf("NewLogger: %v", err)
+	}
+
+	oversized := bytes.Repeat([]byte("a"), int(maxRequestLogReadBytes)+256)
+	body := &trackingReadCloser{reader: bytes.NewReader(oversized)}
+	req, err := http.NewRequest(http.MethodPost, "http://example.com/v1/responses", body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger.LogRequest(req)
+	logger.Shutdown()
+
+	if body.closed {
+		t.Fatal("oversized body should remain open for downstream handler")
+	}
+	downstream, err := io.ReadAll(req.Body)
+	if err != nil {
+		t.Fatalf("read restored body: %v", err)
+	}
+	if err := req.Body.Close(); err != nil {
+		t.Fatalf("close restored body: %v", err)
+	}
+	if !body.closed {
+		t.Fatal("closing restored body did not close underlying reader")
+	}
+	if len(downstream) != len(oversized) {
+		t.Fatalf("restored body len = %d, want %d", len(downstream), len(oversized))
+	}
+
+	content, err := os.ReadFile(logger.currentFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(content), fmt.Sprintf("truncated:bytes_exceeded:%d", maxRequestLogReadBytes)) {
+		t.Fatalf("expected truncated marker in log, got %s", string(content))
+	}
+}
+
+func TestRequestLoggerMiddlewareHandlesNilAndLogsRequest(t *testing.T) {
+	var nilLogger *RequestLogger
+	called := false
+	base := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		w.WriteHeader(http.StatusAccepted)
+	})
+	if got := nilLogger.Middleware(base); got == nil {
+		t.Fatal("nil logger middleware returned nil handler")
+	}
+
+	fileTemplate := filepath.Join(t.TempDir(), "test-%s.jsonl")
+	logger, err := NewLogger(fileTemplate, 10*1024, 5, 100, 50*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequest(http.MethodPost, "http://example.com/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o"}`))
+	req.Header.Set("Authorization", "Bearer sk-secret")
+	rec := httptest.NewRecorder()
+	logger.Middleware(base).ServeHTTP(rec, req)
+	logger.Shutdown()
+
+	if !called || rec.Code != http.StatusAccepted {
+		t.Fatalf("wrapped handler called=%v status=%d", called, rec.Code)
+	}
+	content, err := os.ReadFile(logger.currentFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(content), "/v1/chat/completions") || strings.Contains(string(content), "sk-secret") {
+		t.Fatalf("unexpected middleware log content: %s", string(content))
 	}
 }

@@ -18,7 +18,15 @@ import (
 	"time"
 )
 
-const requestLogFilePerm os.FileMode = 0640
+const (
+	requestLogFilePerm     os.FileMode = 0640
+	maxRequestLogReadBytes int64       = 10 << 20 // 10 MiB; matches gateway JSON body limit
+)
+
+type multiReadCloser struct {
+	io.Reader
+	io.Closer
+}
 
 // RequestLog defines the JSON structure for a log entry.
 type RequestLog struct {
@@ -219,8 +227,23 @@ func (logger *RequestLogger) writeEntry(entry RequestLog) {
 
 }
 
+// Middleware wraps an http.Handler so each request is recorded by the logger
+// before delegating to next. A nil receiver is a no-op.
+func (logger *RequestLogger) Middleware(next http.Handler) http.Handler {
+	if logger == nil || next == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		logger.LogRequest(r)
+		next.ServeHTTP(w, r)
+	})
+}
+
 // LogRequest queues a request for logging. If the queue is full, the log entry is dropped.
 func (logger *RequestLogger) LogRequest(r *http.Request) {
+	if logger == nil || r == nil {
+		return
+	}
 	if logger.privacy.SampleRate <= 0 || (logger.privacy.SampleRate < 1 && rand.Float64() >= logger.privacy.SampleRate) {
 		return
 	}
@@ -236,31 +259,40 @@ func (logger *RequestLogger) LogRequest(r *http.Request) {
 		headers[k] = clean
 	}
 
-	// Read the request body and store it as a string.
+	// Read up to maxRequestLogReadBytes when body logging is enabled, preserving
+	// the full request body stream for downstream handlers and body-limit checks.
 	var bodyStr string
-	if r.Body != nil {
-		// Read the request body.
-		bodyBytes, err := io.ReadAll(r.Body)
-		if err == nil {
-			switch logger.privacy.BodyMode {
-			case "hash":
-				bodyStr = sanitizeBodyForLogging(bodyBytes)
-			case "redacted":
-				if len(bodyBytes) > logger.privacy.MaxBodyBytes {
+	if logger.privacy.BodyMode != "none" && r.Body != nil && r.Body != http.NoBody {
+		origBody := r.Body
+		bodyBytes, err := io.ReadAll(io.LimitReader(origBody, maxRequestLogReadBytes+1))
+		if int64(len(bodyBytes)) > maxRequestLogReadBytes {
+			r.Body = &multiReadCloser{
+				Reader: io.MultiReader(bytes.NewReader(bodyBytes), origBody),
+				Closer: origBody,
+			}
+			bodyStr = fmt.Sprintf("truncated:bytes_exceeded:%d", maxRequestLogReadBytes)
+		} else {
+			_ = origBody.Close()
+			r.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+			if err == nil {
+				switch logger.privacy.BodyMode {
+				case "hash":
 					bodyStr = sanitizeBodyForLogging(bodyBytes)
-				} else {
-					var value any
-					if json.Unmarshal(bodyBytes, &value) == nil {
-						redacted, _ := json.Marshal(redactJSONValue(value, logger.privacy.SensitiveFields))
-						bodyStr = string(redacted)
-					} else {
+				case "redacted":
+					if len(bodyBytes) > logger.privacy.MaxBodyBytes {
 						bodyStr = sanitizeBodyForLogging(bodyBytes)
+					} else {
+						var value any
+						if json.Unmarshal(bodyBytes, &value) == nil {
+							redacted, _ := json.Marshal(redactJSONValue(value, logger.privacy.SensitiveFields))
+							bodyStr = string(redacted)
+						} else {
+							bodyStr = sanitizeBodyForLogging(bodyBytes)
+						}
 					}
 				}
 			}
 		}
-		// Reset the request body so the handler can read it.
-		r.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
 	}
 
 	entry := RequestLog{
@@ -279,6 +311,9 @@ func (logger *RequestLogger) LogRequest(r *http.Request) {
 }
 
 func sanitizeURL(r *http.Request, policy PrivacyPolicy) string {
+	if r == nil || r.URL == nil {
+		return ""
+	}
 	copy := *r.URL
 	query := copy.Query()
 	for key := range query {
