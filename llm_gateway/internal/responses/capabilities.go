@@ -35,13 +35,13 @@ var providerCapabilities = map[string]Capabilities{
 		StreamingEvents: SupportNative,
 	},
 	"vertexai": {
-		Provider: "vertexai", ResponsesTransport: SupportTranslated, StateStorage: SupportGateway,
+		Provider: "vertexai", ResponsesEnabled: true, ResponsesTransport: SupportTranslated, StateStorage: SupportGateway,
 		ReasoningItems: SupportUnavailable, FunctionTools: SupportTranslated, ParallelFunctionCalls: SupportTranslated,
 		WebSearch: SupportUnavailable, FileSearch: SupportUnavailable, CodeInterpreter: SupportUnavailable,
 		StreamingEvents: SupportTranslated,
 	},
 	"bedrock": {
-		Provider: "bedrock", ResponsesTransport: SupportTranslated, StateStorage: SupportGateway,
+		Provider: "bedrock", ResponsesEnabled: true, ResponsesTransport: SupportTranslated, StateStorage: SupportGateway,
 		ReasoningItems: SupportUnavailable, FunctionTools: SupportUnavailable, ParallelFunctionCalls: SupportUnavailable,
 		WebSearch: SupportUnavailable, FileSearch: SupportUnavailable, CodeInterpreter: SupportUnavailable,
 		StreamingEvents: SupportTranslated,

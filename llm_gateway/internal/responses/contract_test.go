@@ -36,8 +36,12 @@ func TestDatedCompatibilitySnapshotMatchesExecutableGates(t *testing.T) {
 	}
 	for _, providerType := range []string{"vertexai", "bedrock"} {
 		capabilities, _ := ProviderCapabilities(providerType)
-		if snapshot.Providers[providerType] != "disabled" || capabilities.ResponsesEnabled {
-			t.Fatalf("%s translation was advertised before qualification", providerType)
+		if snapshot.Providers[providerType] != "translated_streaming" ||
+			!capabilities.ResponsesEnabled ||
+			capabilities.ResponsesTransport != SupportTranslated ||
+			capabilities.StateStorage != SupportGateway ||
+			capabilities.StreamingEvents != SupportTranslated {
+			t.Fatalf("%s translated streaming snapshot does not match executable capability gate: snapshot=%q caps=%#v", providerType, snapshot.Providers[providerType], capabilities)
 		}
 	}
 	openAI, _ := ProviderCapabilities("openai")
@@ -232,8 +236,8 @@ func TestProviderConformanceRejectsUnqualifiedWorkBeforeExecution(t *testing.T) 
 	}{
 		{"OpenAI model without streaming flag", "openai", `{"model":"test","input":"hello","stream":true}`, "stream", false},
 		{"OpenAI hosted web search", "openai", `{"model":"test","input":"hello","tools":[{"type":"web_search"}]}`, "tools[0]", true},
-		{"Vertex translation", "vertexai", `{"model":"test","input":"hello"}`, "model", true},
-		{"Bedrock translation", "bedrock", `{"model":"test","input":"hello"}`, "model", true},
+		{"Vertex reasoning items", "vertexai", `{"model":"test","input":"hello","reasoning":{"effort":"medium"}}`, "reasoning", true},
+		{"Bedrock function tools", "bedrock", `{"model":"test","input":"hello","tools":[{"type":"function","name":"weather","parameters":{"type":"object"}}]}`, "tools[0]", true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

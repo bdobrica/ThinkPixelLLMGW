@@ -40,10 +40,20 @@ type Orchestrator struct {
 	Store StateStore
 }
 
+// TranslatedTransport is the Chat Completions provider boundary used by
+// translated Responses routes (e.g. Vertex AI and AWS Bedrock).
+type TranslatedTransport interface {
+	CreateChatCompletion(ctx context.Context, payload map[string]any, stream bool) (*TransportResponse, error)
+}
+
 type CreateOptions struct {
-	Owner         uuid.UUID
-	ProviderModel string
-	Transport     NativeTransport
+	Owner               uuid.UUID
+	ProviderModel       string
+	ProviderType        string
+	Capabilities        Capabilities
+	MaxContextTokens    int
+	Transport           NativeTransport
+	TranslatedTransport TranslatedTransport
 }
 
 // Retrieve reconstructs the public response from tenant-scoped durable state.

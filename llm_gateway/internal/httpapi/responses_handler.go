@@ -30,6 +30,32 @@ func (t nativeResponsesTransport) CreateResponse(ctx context.Context, payload []
 	return &responses.TransportResponse{StatusCode: result.StatusCode, Body: result.Body, Stream: result.Stream}, nil
 }
 
+type translatedResponsesTransport struct {
+	provider providers.Provider
+	model    string
+}
+
+func (t translatedResponsesTransport) CreateChatCompletion(ctx context.Context, payload map[string]any, stream bool) (*responses.TransportResponse, error) {
+	result, err := t.provider.Chat(ctx, providers.ChatRequest{Model: t.model, Payload: payload, Stream: stream})
+	if err != nil {
+		return nil, err
+	}
+	return &responses.TransportResponse{StatusCode: result.StatusCode, Body: result.Body, Stream: result.Stream}, nil
+}
+
+func resolveMaxContextTokens(details *storage.ModelWithDetails) int {
+	if details == nil || details.Model == nil {
+		return 0
+	}
+	if details.MaxContextWindowTokens > 0 {
+		return details.MaxContextWindowTokens
+	}
+	if details.MaxInputTokens > 0 {
+		return details.MaxInputTokens
+	}
+	return details.MaxTokens
+}
+
 func (d *Dependencies) handleResponseResource(w http.ResponseWriter, r *http.Request) {
 	apiKey, ok := middleware.GetAPIKeyRecord(r.Context())
 	if !ok {
@@ -142,8 +168,21 @@ func (d *Dependencies) handleResponses(w http.ResponseWriter, r *http.Request) {
 		writeResponsesValidationError(w, err)
 		return
 	}
-	nativeProvider, ok := providers.AsResponsesProvider(provider)
-	if !ok || providerCaps.ResponsesTransport != responses.SupportNative {
+	var (
+		nativeProvider providers.ResponsesProvider
+		isTranslated   bool
+	)
+	switch providerCaps.ResponsesTransport {
+	case responses.SupportNative:
+		var nativeOK bool
+		nativeProvider, nativeOK = providers.AsResponsesProvider(provider)
+		if !nativeOK {
+			writeResponsesUnsupported(w, "model", "selected provider does not implement native Responses transport")
+			return
+		}
+	case responses.SupportTranslated:
+		isTranslated = true
+	default:
 		writeResponsesUnsupported(w, "model", "item-aware translation is not enabled for the selected provider")
 		return
 	}
@@ -176,15 +215,30 @@ func (d *Dependencies) handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	options := responses.CreateOptions{
-		Owner:         owner,
-		ProviderModel: providerModel,
-		Transport:     nativeResponsesTransport{provider: nativeProvider},
+		Owner:            owner,
+		ProviderModel:    providerModel,
+		ProviderType:     provider.Type(),
+		Capabilities:     providerCaps,
+		MaxContextTokens: resolveMaxContextTokens(details),
+	}
+	if isTranslated {
+		options.TranslatedTransport = translatedResponsesTransport{provider: provider, model: providerModel}
+	} else {
+		options.Transport = nativeResponsesTransport{provider: nativeProvider}
 	}
 	if request.Stream {
-		d.handleResponsesStream(w, r, start, requestID, apiKey.ID, apiKey.Name, apiKey.Tags, provider, providerModel, *request, details, options)
+		d.handleResponsesStream(w, r, start, requestID, apiKey.ID, apiKey.Name, apiKey.Tags, provider, providerModel, *request, details, options, isTranslated)
 		return
 	}
-	result, status, err := d.Responses.CreateNative(r.Context(), *request, options)
+	var (
+		result *responses.Response
+		status int
+	)
+	if isTranslated {
+		result, status, err = d.Responses.CreateTranslated(r.Context(), *request, options)
+	} else {
+		result, status, err = d.Responses.CreateNative(r.Context(), *request, options)
+	}
 	if err != nil {
 		d.enqueueLogRecord(&logging.LogRecord{Timestamp: time.Now(), RequestID: requestID, APIKeyID: apiKey.ID, APIKeyName: apiKey.Name,
 			Provider: provider.Type(), Model: providerModel, Alias: request.Model, ProviderMs: time.Since(start).Milliseconds(),
@@ -238,6 +292,7 @@ func (d *Dependencies) handleResponsesStream(
 	request responses.CreateRequest,
 	details *storage.ModelWithDetails,
 	options responses.CreateOptions,
+	translated bool,
 ) {
 	providerType := provider.Type()
 	flusher, ok := w.(http.Flusher)
@@ -257,7 +312,16 @@ func (d *Dependencies) handleResponsesStream(
 		return responses.NewSSEWriter(w), nil
 	}
 
-	summary, status, err := d.Responses.CreateNativeStream(r.Context(), request, options, openWriter)
+	var (
+		summary *responses.StreamSummary
+		status  int
+		err     error
+	)
+	if translated {
+		summary, status, err = d.Responses.CreateTranslatedStream(r.Context(), request, options, openWriter)
+	} else {
+		summary, status, err = d.Responses.CreateNativeStream(r.Context(), request, options, openWriter)
+	}
 	if err != nil {
 		d.enqueueLogRecord(&logging.LogRecord{Timestamp: time.Now(), RequestID: requestID, APIKeyID: apiKeyID, APIKeyName: apiKeyName,
 			Provider: providerType, Model: providerModel, Alias: request.Model, ProviderMs: time.Since(start).Milliseconds(),
@@ -358,6 +422,16 @@ func writeResponsesCreateError(w http.ResponseWriter, err error) {
 	}
 	if errors.Is(err, responses.ErrNotFound) {
 		writeResponsesError(w, http.StatusNotFound, nil, "not_found", "response not found")
+		return
+	}
+	if errors.Is(err, responses.ErrContextLengthExceeded) {
+		param := "input"
+		writeResponsesError(w, http.StatusBadRequest, &param, "context_length_exceeded", err.Error())
+		return
+	}
+	if errors.Is(err, responses.ErrTraversalLimit) {
+		param := "previous_response_id"
+		writeResponsesError(w, http.StatusBadRequest, &param, "invalid_value", err.Error())
 		return
 	}
 	var validation *responses.ValidationError

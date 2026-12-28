@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -409,5 +410,231 @@ func TestHandleResponsesNonStreamingWorksThroughWrappedProvider(t *testing.T) {
 	}
 	if resp.ID == "resp_up_sync" || !strings.HasPrefix(resp.ID, "resp_") {
 		t.Fatalf("unexpected gateway response ID: %q", resp.ID)
+	}
+}
+
+func TestHandleResponsesTranslatedVertexAIStreamingAndContinuation(t *testing.T) {
+	var seenPayloads []map[string]any
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/chat/completions" {
+			t.Fatalf("unexpected Vertex AI path: %s", r.URL.Path)
+		}
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("decode upstream payload: %v", err)
+		}
+		seenPayloads = append(seenPayloads, body)
+
+		if stream, _ := body["stream"].(bool); stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			chunks := []string{
+				`data: {"id":"v-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"Hello "},"finish_reason":null}]}` + "\n\n",
+				`data: {"id":"v-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Vertex!"},"finish_reason":null}]}` + "\n\n",
+				`data: {"id":"v-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n",
+				`data: {"id":"v-1","object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150}}` + "\n\n",
+				"data: [DONE]\n\n",
+			}
+			for _, chunk := range chunks {
+				_, _ = w.Write([]byte(chunk))
+				w.(http.Flusher).Flush()
+			}
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{
+			"id":"v-2",
+			"object":"chat.completion",
+			"model":"google/gemini-2.5-pro",
+			"choices":[{"index":0,"message":{"role":"assistant","content":"Follow-up answer"},"finish_reason":"stop"}],
+			"usage":{"prompt_tokens":120,"completion_tokens":40,"total_tokens":160}
+		}`))
+	}))
+	defer upstream.Close()
+
+	vertexProvider, err := providers.NewVertexAIProvider(providers.ProviderConfig{
+		ID:          "prov-vertex",
+		Name:        "Vertex AI",
+		Type:        "vertexai",
+		Credentials: map[string]string{"access_token": "vertex-token"},
+		Config:      map[string]any{"project_id": "proj-1", "location": "us-central1", "base_url": upstream.URL},
+	})
+	if err != nil {
+		t.Fatalf("NewVertexAIProvider: %v", err)
+	}
+	model := &models.Model{
+		ID:                              uuid.New(),
+		ModelName:                       "google/gemini-2.5-pro",
+		ProviderID:                      "vertexai",
+		SupportsStreamingOutput:         true,
+		SupportsFunctionCalling:         true,
+		SupportsParallelFunctionCalling: true,
+		MaxInputTokens:                  32000,
+		PricingComponents: []models.PricingComponent{
+			{Direction: models.PricingDirectionInput, Modality: models.PricingModalityText, Unit: models.PricingUnit1KTokens, Price: 0.001},
+			{Direction: models.PricingDirectionOutput, Modality: models.PricingModalityText, Unit: models.PricingUnit1KTokens, Price: 0.004},
+		},
+	}
+	billingQ := &captureBillingQueue{}
+	usageQ := &captureUsageQueue{}
+	metricCapture := &captureMetrics{}
+	store := newMemoryResponsesStore()
+	deps := &Dependencies{
+		Providers: &staticResponsesRegistry{
+			provider:      &wrappedTestProvider{Provider: vertexProvider},
+			providerModel: "google/gemini-2.5-pro",
+			details:       &storage.ModelWithDetails{Model: model, PricingComponents: model.PricingComponents},
+		},
+		RateLimit:     allowAllLimiter{},
+		Billing:       billing.NewNoopService(),
+		Logger:        &captureLogSink{},
+		BillingWorker: billingQ,
+		UsageWorker:   usageQ,
+		Metrics:       metricCapture,
+		Responses:     &responses.Orchestrator{Store: store},
+	}
+
+	keyID := uuid.New().String()
+
+	// 1. Streaming request to Vertex AI translated Responses route.
+	streamReq := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gemini-2.5-pro","instructions":"Be brief.","input":"Say hi","stream":true}`))
+	streamReq = withAPIKeyContext(streamReq, keyID)
+	streamRec := httptest.NewRecorder()
+	deps.handleResponses(streamRec, streamReq)
+
+	if streamRec.Code != http.StatusOK {
+		t.Fatalf("stream status = %d, body = %s", streamRec.Code, streamRec.Body.String())
+	}
+	sseText := streamRec.Body.String()
+	if strings.Contains(sseText, "[DONE]") || !strings.Contains(sseText, "event: response.completed\n") || !strings.Contains(sseText, `"delta":"Hello "`) {
+		t.Fatalf("unexpected translated SSE response:\n%s", sseText)
+	}
+	if len(billingQ.updates) != 1 || billingQ.updates[0].CostUSD <= 0 {
+		t.Fatalf("expected billing update from Vertex stream, got %#v", billingQ.updates)
+	}
+	if len(usageQ.records) != 1 || usageQ.records[0].InputTokens != 100 || usageQ.records[0].OutputTokens != 50 {
+		t.Fatalf("unexpected usage records: %#v", usageQ.records)
+	}
+
+	// Find persisted gateway response ID and continue conversation with non-streaming request.
+	var firstRespID string
+	for id := range store.records {
+		firstRespID = id
+	}
+	if firstRespID == "" {
+		t.Fatal("expected first response persisted in store")
+	}
+
+	// 2. Follow-up request referencing previous_response_id.
+	followReq := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gemini-2.5-pro","previous_response_id":"`+firstRespID+`","input":"And now?"}`))
+	followReq = withAPIKeyContext(followReq, keyID)
+	followRec := httptest.NewRecorder()
+	deps.handleResponses(followRec, followReq)
+
+	if followRec.Code != http.StatusOK {
+		t.Fatalf("follow-up status = %d, body = %s", followRec.Code, followRec.Body.String())
+	}
+	var followResp responses.Response
+	if err := json.Unmarshal(followRec.Body.Bytes(), &followResp); err != nil {
+		t.Fatal(err)
+	}
+	if followResp.PreviousResponseID == nil || *followResp.PreviousResponseID != firstRespID {
+		t.Fatalf("unexpected previous_response_id: %v", followResp.PreviousResponseID)
+	}
+	if len(followResp.Output) != 1 || followResp.Output[0].Content[0].Text != "Follow-up answer" {
+		t.Fatalf("unexpected follow-up output: %#v", followResp.Output)
+	}
+	if len(seenPayloads) != 2 {
+		t.Fatalf("expected 2 upstream requests, got %d", len(seenPayloads))
+	}
+	// Verify second request replayed user + assistant history without inheriting old instructions.
+	secondMsgs, _ := seenPayloads[1]["messages"].([]any)
+	if len(secondMsgs) != 3 {
+		t.Fatalf("expected 3 replayed messages (user, assistant, user), got %#v", secondMsgs)
+	}
+}
+
+type fakeBedrockChatProvider struct {
+	called bool
+}
+
+func (f *fakeBedrockChatProvider) ID() string   { return "prov-bedrock" }
+func (f *fakeBedrockChatProvider) Name() string { return "Bedrock" }
+func (f *fakeBedrockChatProvider) Type() string { return "bedrock" }
+func (f *fakeBedrockChatProvider) ValidateCredentials(context.Context) error {
+	return nil
+}
+func (f *fakeBedrockChatProvider) Close() error { return nil }
+func (f *fakeBedrockChatProvider) Chat(_ context.Context, req providers.ChatRequest) (*providers.ChatResponse, error) {
+	f.called = true
+	if req.Stream {
+		body := strings.Join([]string{
+			`data: {"id":"bedrock-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}`,
+			``,
+			`data: {"id":"bedrock-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"From Bedrock"},"finish_reason":null}]}`,
+			``,
+			`data: {"id":"bedrock-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+			``,
+			`data: {"id":"bedrock-1","object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":20,"completion_tokens":10,"total_tokens":30}}`,
+			``,
+			`data: [DONE]`,
+			``,
+		}, "\n")
+		return &providers.ChatResponse{StatusCode: http.StatusOK, Stream: io.NopCloser(strings.NewReader(body))}, nil
+	}
+	return &providers.ChatResponse{
+		StatusCode: http.StatusOK,
+		Body:       []byte(`{"id":"bedrock-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"From Bedrock"},"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":10,"total_tokens":30}}`),
+	}, nil
+}
+
+func TestHandleResponsesTranslatedBedrockStreamingAndToolGate(t *testing.T) {
+	bedrock := &fakeBedrockChatProvider{}
+	model := &models.Model{
+		ID:                      uuid.New(),
+		ModelName:               "anthropic.claude-3-5-sonnet",
+		ProviderID:              "bedrock",
+		SupportsStreamingOutput: true,
+		SupportsFunctionCalling: true, // Provider capability must still block function tools on Bedrock!
+		MaxInputTokens:          32000,
+	}
+	deps := &Dependencies{
+		Providers: &staticResponsesRegistry{
+			provider:      bedrock,
+			providerModel: "anthropic.claude-3-5-sonnet",
+			details:       &storage.ModelWithDetails{Model: model},
+		},
+		RateLimit: allowAllLimiter{},
+		Billing:   billing.NewNoopService(),
+		Logger:    &captureLogSink{},
+		Metrics:   &captureMetrics{},
+		Responses: &responses.Orchestrator{Store: newMemoryResponsesStore()},
+	}
+
+	keyID := uuid.New().String()
+
+	// Function tools on Bedrock must fail closed BEFORE provider execution.
+	toolReq := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"claude","input":"hi","tools":[{"type":"function","name":"weather","parameters":{"type":"object"}}]}`))
+	toolReq = withAPIKeyContext(toolReq, keyID)
+	toolRec := httptest.NewRecorder()
+	deps.handleResponses(toolRec, toolReq)
+
+	if toolRec.Code != http.StatusBadRequest || bedrock.called {
+		t.Fatalf("Bedrock function tool should fail before provider call: status=%d called=%v body=%s", toolRec.Code, bedrock.called, toolRec.Body.String())
+	}
+
+	// Text streaming on Bedrock succeeds and emits Responses SSE events.
+	streamReq := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"claude","input":"hi","stream":true}`))
+	streamReq = withAPIKeyContext(streamReq, keyID)
+	streamRec := httptest.NewRecorder()
+	deps.handleResponses(streamRec, streamReq)
+
+	if streamRec.Code != http.StatusOK || !bedrock.called {
+		t.Fatalf("Bedrock stream failed: status=%d called=%v body=%s", streamRec.Code, bedrock.called, streamRec.Body.String())
+	}
+	if !strings.Contains(streamRec.Body.String(), "event: response.completed\n") || !strings.Contains(streamRec.Body.String(), `"delta":"From Bedrock"`) {
+		t.Fatalf("unexpected Bedrock SSE output:\n%s", streamRec.Body.String())
 	}
 }

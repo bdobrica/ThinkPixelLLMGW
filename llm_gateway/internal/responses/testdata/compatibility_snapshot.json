@@ -12,8 +12,8 @@
   },
   "providers": {
     "openai": "native_streaming",
-    "vertexai": "disabled",
-    "bedrock": "disabled"
+    "vertexai": "translated_streaming",
+    "bedrock": "translated_streaming"
   },
   "output_item_types": ["reasoning", "message", "function_call"],
   "advertised_stream_events": [
