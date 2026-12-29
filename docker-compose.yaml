@@ -46,7 +46,7 @@ services:
 
   # MinIO (S3-compatible storage)
   minio:
-    image: minio/minio:RELEASE.2025-04-22T22-12-26Z
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
     container_name: gw-minio
     command: server /data --console-address ":9001"
     environment:
@@ -70,7 +70,7 @@ services:
 
   # MinIO Client - Create bucket on startup
   minio-create-bucket:
-    image: minio/mc:RELEASE.2025-04-16T18-13-26Z
+    image: pgsty/mc:RELEASE.2026-12-26T00-00-00Z@sha256:20164e69395ae07edfb81e9a5160cda33e36e86cdfabba6f11b7c3b8e5b5c8af
     container_name: gw-minio-setup
     depends_on:
       minio:
