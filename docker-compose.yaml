@@ -79,7 +79,7 @@ services:
       /bin/sh -c "
       /usr/bin/mc alias set myminio http://gw-minio:9000 minioadmin minioadmin;
       /usr/bin/mc mb myminio/llm-logs --ignore-existing;
-      /usr/bin/mc policy set download myminio/llm-logs;
+      /usr/bin/mc anonymous set download myminio/llm-logs;
       exit 0;
       "
     networks:
@@ -99,7 +99,8 @@ services:
       minio:
         condition: service_healthy
     env_file:
-      - .env  # Load environment variables from .env file
+      - path: .env  # Load environment variables from .env file when present
+        required: false
     environment:
       # HTTP Server
       GATEWAY_HTTP_PORT: "8080"
