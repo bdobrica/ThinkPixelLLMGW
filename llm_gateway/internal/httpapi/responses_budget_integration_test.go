@@ -42,8 +42,10 @@ func TestBudgetedResponsesRejectConcurrentOverCapDispatch(t *testing.T) {
 		}
 		var payload responses.CreateRequest
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil ||
-			payload.MaxOutputTokens == nil || *payload.MaxOutputTokens != 5 || payload.ServiceTier != "default" {
-			t.Error("provider request did not enforce the pinned output ceiling and tier")
+			payload.MaxOutputTokens == nil || *payload.MaxOutputTokens != 5 || payload.ServiceTier != "default" ||
+			payload.ParallelToolCalls == nil || *payload.ParallelToolCalls ||
+			len(payload.Tools) != 1 || payload.Tools[0].Name != "approved_tool" {
+			t.Error("provider request did not enforce the pinned output, tier and client tool")
 		}
 		close(reachedProvider)
 		select {
@@ -66,7 +68,7 @@ func TestBudgetedResponsesRejectConcurrentOverCapDispatch(t *testing.T) {
 	}
 	model := &models.Model{
 		ID: modelID, ProviderID: providerID.String(), ModelName: "test-model-v1", Version: "v1",
-		Currency: "USD", SupportsTextInput: true, SupportsTextOutput: true, MaxContextWindowTokens: 10,
+		Currency: "USD", SupportsTextInput: true, SupportsTextOutput: true, SupportsFunctionCalling: true, SupportsParallelFunctionCalling: true, MaxContextWindowTokens: 10,
 		Metadata: models.JSONB{"responses_budget_profile": "native-openai-text/v1"},
 		PricingComponents: []models.PricingComponent{
 			{Direction: models.PricingDirectionInput, Modality: models.PricingModalityText, Unit: models.PricingUnitToken, PriceNanoUSD: 2},
@@ -86,8 +88,8 @@ func TestBudgetedResponsesRejectConcurrentOverCapDispatch(t *testing.T) {
 	requestBody, err := json.Marshal(CreateAPIKeyRequest{
 		Name: "budget-test-" + uuid.NewString(), AllowedModels: []string{model.ModelName},
 		ExpiresAt: new(time.Now().Add(time.Minute).UTC().Format(time.RFC3339)), ResponsesBudget: &models.ResponsesBudget{
-			SchemaVersion: models.ResponsesBudgetVersion, ModelID: modelID, ProviderID: providerID,
-			ProviderModel: model.ModelName, LimitNanoUSD: 35, MaxOutputTokens: 5,
+			SchemaVersion: models.ResponsesToolBudgetVersion, ModelID: modelID, ProviderID: providerID,
+			ProviderModel: model.ModelName, LimitNanoUSD: 35, MaxOutputTokens: 5, ToolName: "approved_tool",
 		},
 	})
 	if err != nil {
@@ -96,8 +98,11 @@ func TestBudgetedResponsesRejectConcurrentOverCapDispatch(t *testing.T) {
 	admin := NewAdminAPIKeysHandler(db)
 	admin.Create(system, httptest.NewRequest(http.MethodPost, "/admin/keys", bytes.NewReader(requestBody)))
 	var created APIKeyCreatedResponse
+	var echoed models.ResponsesBudget
 	if system.Code != http.StatusCreated || json.Unmarshal(system.Body.Bytes(), &created) != nil ||
-		!strings.HasPrefix(created.Key, models.ResponsesBudgetKeyPrefix) || created.ResponsesReservedNanoUSD == nil {
+		!strings.HasPrefix(created.Key, models.ResponsesBudgetKeyPrefix) || created.ResponsesReservedNanoUSD == nil ||
+		json.Unmarshal(created.ResponsesBudget, &echoed) != nil || echoed.SchemaVersion != models.ResponsesToolBudgetVersion ||
+		echoed.ToolName != "approved_tool" {
 		t.Fatalf("budget key creation failed: HTTP %d", system.Code)
 	}
 	keyPath := "/admin/keys/" + created.ID
@@ -119,7 +124,7 @@ func TestBudgetedResponsesRejectConcurrentOverCapDispatch(t *testing.T) {
 	if bad := send("/v1/chat/completions", "{}"); bad.Code != http.StatusForbidden {
 		t.Fatalf("restricted key reached Chat Completions: %d", bad.Code)
 	}
-	const sample = `{"model":"test-model-v1","input":"hello","max_output_tokens":30}`
+	const sample = `{"model":"test-model-v1","input":"hello","max_output_tokens":30,"tools":[{"type":"function","name":"approved_tool","parameters":{"type":"object","properties":{}}},{"type":"function","name":"other_tool","parameters":{"type":"object","properties":{}}}],"parallel_tool_calls":true}`
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() { done <- send("/v1/responses", sample) }()
 	select {

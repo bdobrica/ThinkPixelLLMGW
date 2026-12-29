@@ -30,14 +30,21 @@ func (d *Dependencies) reserveResponsesBudget(w http.ResponseWriter, r *http.Req
 	}
 	request.MaxOutputTokens = &output
 	request.ServiceTier = "default"
-	if budget.DisableTools {
-		request.Tools = nil
-		request.ToolChoice = json.RawMessage(`"none"`)
+	if budget.DisableTools || budget.ToolName != "" {
 		for _, item := range request.Input.Items {
 			if item.Type == "additional_tools" {
 				writeResponsesError(w, http.StatusUnprocessableEntity, nil, "unsupported_budgeted_request", "tool additions are outside the execution grant")
 				return false
 			}
+		}
+		request.Tools = filterBudgetedTools(request.Tools, budget.ToolNamespace, budget.ToolName)
+		request.ToolChoice = json.RawMessage(`"none"`)
+		if len(request.Tools) != 0 {
+			request.ToolChoice = json.RawMessage(`"auto"`)
+		}
+		if budget.ToolName != "" {
+			parallel := false
+			request.ParallelToolCalls = &parallel
 		}
 	}
 	cost, ok := details.ReserveResponsesCost(output)
@@ -58,6 +65,28 @@ func (d *Dependencies) reserveResponsesBudget(w http.ResponseWriter, r *http.Req
 		writeResponsesError(w, http.StatusPaymentRequired, nil, "execution_budget_exceeded", "Responses budget or key authority exhausted")
 	}
 	return reserved
+}
+
+// Keep exactly the qualified client function. The caller still executes
+// the tool and must independently enforce its Run's invocation budget.
+func filterBudgetedTools(tools []responses.Tool, namespace, name string) []responses.Tool {
+	if name == "" {
+		return nil
+	}
+	for _, tool := range tools {
+		if namespace == "" && tool.Type == "function" && tool.Name == name {
+			return []responses.Tool{tool}
+		}
+		if namespace != "" && tool.Type == "namespace" && tool.Name == namespace {
+			for _, child := range tool.Tools {
+				if child.Type == "function" && child.Name == name {
+					tool.Tools = []responses.Tool{child}
+					return []responses.Tool{tool}
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func budgetedTextRequest(request *responses.CreateRequest) bool {

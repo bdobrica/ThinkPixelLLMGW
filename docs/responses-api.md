@@ -137,3 +137,13 @@ and keep the receipt. Then read `GET /admin/keys/{id}`. The
 `measured_nano_usd`. Only treat measured cost as complete when the key is
 disabled and `unmeasured_requests` is zero. Retain the conservative debit for
 an interrupted response even when the provider supplies partial usage.
+
+For a budgeted key limited to one client-executed function, the trusted
+issuer may specify `tool_name` and, if the client announces the function in a
+Responses namespace, `tool_namespace` with budget policy version `1.1.0`. Gateways that
+only support `1.0.0` refuse these keys.
+`disable_tools` must be false. LLMGW forwards only the matching function,
+uses automatic tool choice when it is present, and turns off parallel calls.
+Requests with input-level tool additions are refused in this profile. Model
+request reservations and retirement are the same as for other budgeted keys.
+The runtime's tool gateway independently authorizes and meters each invocation.

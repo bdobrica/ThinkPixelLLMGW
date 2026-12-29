@@ -2,6 +2,7 @@ package models
 
 import (
 	"math"
+	"regexp"
 	"strings"
 
 	"github.com/google/uuid"
@@ -16,22 +17,38 @@ type ResponsesBudget struct {
 	LimitNanoUSD    NanoUSD   `json:"limit_nano_usd"`
 	DisableTools    bool      `json:"disable_tools,omitempty"`
 	MaxOutputTokens int       `json:"max_output_tokens"`
+	ToolNamespace   string    `json:"tool_namespace,omitempty"`
+	ToolName        string    `json:"tool_name,omitempty"`
 }
 
 const (
-	ResponsesBudgetVersion   = "1.0.0"
-	ResponsesBudgetKeyPrefix = "sk-budget-"
+	ResponsesBudgetVersion     = "1.0.0"
+	ResponsesToolBudgetVersion = "1.1.0"
+	ResponsesBudgetKeyPrefix   = "sk-budget-"
 )
 
 // BoundedKeyHash keeps these credentials unavailable to gateways that do not
 // implement budgeted keys. The R marker cannot be produced by hex SHA-256.
 func BoundedKeyHash(digest string) string { return "R" + digest[:63] }
 
+var budgetToolName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
+
 func (b ResponsesBudget) Valid() bool {
-	return b.SchemaVersion == ResponsesBudgetVersion && b.ProviderID != uuid.Nil && b.ModelID != uuid.Nil &&
-		b.ProviderModel != "" && strings.TrimSpace(b.ProviderModel) == b.ProviderModel && len(b.ProviderModel) <= 128 &&
-		b.LimitNanoUSD >= 0 && b.LimitNanoUSD <= 9_007_199_254_740_991 &&
-		b.MaxOutputTokens > 0 && b.MaxOutputTokens <= math.MaxInt32
+	if b.ProviderID == uuid.Nil || b.ModelID == uuid.Nil || b.ProviderModel == "" ||
+		strings.TrimSpace(b.ProviderModel) != b.ProviderModel || len(b.ProviderModel) > 128 ||
+		b.LimitNanoUSD < 0 || b.LimitNanoUSD > 9_007_199_254_740_991 || b.MaxOutputTokens <= 0 ||
+		b.MaxOutputTokens > math.MaxInt32 {
+		return false
+	}
+	switch b.SchemaVersion {
+	case ResponsesBudgetVersion:
+		return b.ToolName == "" && b.ToolNamespace == ""
+	case ResponsesToolBudgetVersion:
+		return !b.DisableTools && budgetToolName.MatchString(b.ToolName) &&
+			(b.ToolNamespace == "" || budgetToolName.MatchString(b.ToolNamespace))
+	default:
+		return false
+	}
 }
 
 // ReserveResponsesCost uses the qualified provider context ceiling for input
