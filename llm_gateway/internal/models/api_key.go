@@ -17,6 +17,8 @@ type APIKey struct {
 	RateLimitPerMinute   int            `db:"rate_limit_per_minute"`
 	MonthlyBudgetNanoUSD *NanoUSD       `db:"monthly_budget_nano_usd"` // exact persisted value; NULL = unlimited
 	MonthlyBudgetUSD     *float64       `db:"-"`                       // JSON/API compatibility boundary
+	ResponsesBudget      []byte         `db:"responses_budget"`
+	ResponsesReserved    NanoUSD        `db:"responses_reserved_nano_usd"`
 	Enabled              bool           `db:"enabled"`
 	ExpiresAt            *time.Time     `db:"expires_at"`
 	CreatedAt            time.Time      `db:"created_at"`

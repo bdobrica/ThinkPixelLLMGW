@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"strconv"
 	"strings"
@@ -32,13 +33,14 @@ func NewAdminAPIKeysHandler(db *storage.DB) *AdminAPIKeysHandler {
 
 // CreateAPIKeyRequest represents the request to create a new API key
 type CreateAPIKeyRequest struct {
-	Name               string            `json:"name"`
-	AllowedModels      []string          `json:"allowed_models,omitempty"`
-	RateLimitPerMinute int               `json:"rate_limit_per_minute"`
-	MonthlyBudgetUSD   *float64          `json:"monthly_budget_usd,omitempty"`
-	Enabled            *bool             `json:"enabled,omitempty"`
-	ExpiresAt          *string           `json:"expires_at,omitempty"` // RFC3339 format
-	Tags               map[string]string `json:"tags,omitempty"`
+	ResponsesBudget    *models.ResponsesBudget `json:"responses_budget,omitempty"`
+	Name               string                  `json:"name"`
+	AllowedModels      []string                `json:"allowed_models,omitempty"`
+	RateLimitPerMinute int                     `json:"rate_limit_per_minute"`
+	MonthlyBudgetUSD   *float64                `json:"monthly_budget_usd,omitempty"`
+	Enabled            *bool                   `json:"enabled,omitempty"`
+	ExpiresAt          *string                 `json:"expires_at,omitempty"` // RFC3339 format
+	Tags               map[string]string       `json:"tags,omitempty"`
 }
 
 // UpdateAPIKeyRequest represents the request to update an API key
@@ -54,22 +56,25 @@ type UpdateAPIKeyRequest struct {
 
 // APIKeyResponse represents an API key response (without plaintext key or hash)
 type APIKeyResponse struct {
-	ID                 string            `json:"id"`
-	Name               string            `json:"name"`
-	AllowedModels      []string          `json:"allowed_models"`
-	RateLimitPerMinute int               `json:"rate_limit_per_minute"`
-	MonthlyBudgetUSD   *float64          `json:"monthly_budget_usd,omitempty"`
-	Enabled            bool              `json:"enabled"`
-	ExpiresAt          *string           `json:"expires_at,omitempty"`
-	Tags               map[string]string `json:"tags,omitempty"`
-	CreatedAt          string            `json:"created_at"`
-	UpdatedAt          string            `json:"updated_at"`
+	ResponsesBudget          json.RawMessage   `json:"responses_budget,omitempty"`
+	ResponsesReservedNanoUSD *models.NanoUSD   `json:"responses_reserved_nano_usd,omitempty"`
+	ID                       string            `json:"id"`
+	Name                     string            `json:"name"`
+	AllowedModels            []string          `json:"allowed_models"`
+	RateLimitPerMinute       int               `json:"rate_limit_per_minute"`
+	MonthlyBudgetUSD         *float64          `json:"monthly_budget_usd,omitempty"`
+	Enabled                  bool              `json:"enabled"`
+	ExpiresAt                *string           `json:"expires_at,omitempty"`
+	Tags                     map[string]string `json:"tags,omitempty"`
+	CreatedAt                string            `json:"created_at"`
+	UpdatedAt                string            `json:"updated_at"`
 }
 
 // APIKeyDetailResponse represents a detailed API key response with usage stats
 type APIKeyDetailResponse struct {
 	APIKeyResponse
-	UsageStats UsageStats `json:"usage_stats"`
+	UsageStats           UsageStats                    `json:"usage_stats"`
+	ResponsesBudgetUsage *storage.ResponsesBudgetUsage `json:"responses_budget_usage,omitempty"`
 }
 
 // APIKeyCreatedResponse represents the response when creating a new API key
@@ -158,6 +163,13 @@ func (h *AdminAPIKeysHandler) Create(w http.ResponseWriter, r *http.Request) {
 		expiresAt = &parsedTime
 	}
 
+	if req.ResponsesBudget != nil && (!req.ResponsesBudget.Valid() ||
+		expiresAt == nil || !expiresAt.After(time.Now()) ||
+		len(req.AllowedModels) != 1 || req.AllowedModels[0] != req.ResponsesBudget.ProviderModel) {
+		utils.RespondWithError(w, http.StatusBadRequest, "Invalid Responses budget, model allowlist or expiry")
+		return
+	}
+
 	// Generate the API key
 	plaintextKey, err := generateAPIKey()
 	if err != nil {
@@ -177,6 +189,11 @@ func (h *AdminAPIKeysHandler) Create(w http.ResponseWriter, r *http.Request) {
 		RateLimitPerMinute: req.RateLimitPerMinute,
 		Enabled:            enabled,
 		ExpiresAt:          expiresAt,
+	}
+	if req.ResponsesBudget != nil {
+		plaintextKey = models.ResponsesBudgetKeyPrefix + strings.TrimPrefix(plaintextKey, "sk-")
+		apiKey.KeyHash = models.BoundedKeyHash(hashAPIKey(plaintextKey))
+		apiKey.ResponsesBudget, _ = json.Marshal(req.ResponsesBudget)
 	}
 	if err := applyMonthlyBudgetUSD(apiKey, req.MonthlyBudgetUSD); err != nil {
 		utils.RespondWithError(w, http.StatusBadRequest, "Invalid monthly_budget_usd value")
@@ -299,6 +316,14 @@ func (h *AdminAPIKeysHandler) GetByID(w http.ResponseWriter, r *http.Request) {
 		APIKeyResponse: h.toAPIKeyResponse(apiKey),
 		UsageStats:     usageStats,
 	}
+	if apiKey.ResponsesBudget != nil {
+		usage, err := apiKeyRepo.ResponsesBudgetUsage(r.Context(), keyID)
+		if err != nil {
+			utils.RespondWithError(w, http.StatusServiceUnavailable, "Responses budget usage unavailable")
+			return
+		}
+		response.ResponsesBudgetUsage = &usage
+	}
 
 	utils.RespondWithJSON(w, http.StatusOK, response)
 }
@@ -337,6 +362,20 @@ func (h *AdminAPIKeysHandler) Update(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		utils.RespondWithError(w, http.StatusInternalServerError, "Failed to get API key")
+		return
+	}
+
+	if apiKey.ResponsesBudget != nil {
+		if req.Enabled == nil || *req.Enabled || req.ExpiresAt != nil || req.Name != nil ||
+			req.AllowedModels != nil || req.RateLimitPerMinute != nil || req.MonthlyBudgetUSD != nil || req.Tags != nil {
+			utils.RespondWithError(w, http.StatusConflict, "Responses budget keys only support disabling")
+			return
+		}
+		if err := apiKeyRepo.DisableResponsesBudget(r.Context(), apiKey); err != nil {
+			utils.RespondWithError(w, http.StatusServiceUnavailable, "Responses budget key revocation unavailable")
+			return
+		}
+		utils.RespondWithJSON(w, http.StatusOK, h.toAPIKeyResponse(apiKey))
 		return
 	}
 
@@ -463,6 +502,11 @@ func (h *AdminAPIKeysHandler) Regenerate(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	if oldKey.ResponsesBudget != nil || strings.HasPrefix(oldKey.KeyHash, "R") {
+		utils.RespondWithError(w, http.StatusConflict, "Create a new key to replace an expired or revoked Responses budget")
+		return
+	}
+
 	// Generate new API key
 	plaintextKey, err := generateAPIKey()
 	if err != nil {
@@ -508,6 +552,10 @@ func (h *AdminAPIKeysHandler) toAPIKeyResponse(key *models.APIKey) APIKeyRespons
 		response.ExpiresAt = &expiresAt
 	}
 
+	if key.ResponsesBudget != nil {
+		response.ResponsesBudget = key.ResponsesBudget
+		response.ResponsesReservedNanoUSD = &key.ResponsesReserved
+	}
 	if len(key.Tags) > 0 {
 		response.Tags = key.Tags
 	}

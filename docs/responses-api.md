@@ -101,3 +101,39 @@ go test ./internal/responses
 ```
 
 The endpoint suite must additionally verify official OpenAI SDK behavior before the Responses API is advertised as generally compatible.
+
+## Bounded execution keys
+
+A trusted administrator may include a versioned `responses_budget` object in
+`POST /admin/keys`. Set `schema_version` to `1.0.0`, `provider_id` and
+`model_id` to the exact route IDs, `provider_model` to its pinned upstream
+model, `limit_nano_usd` to the lifetime ceiling, and `max_output_tokens` to the
+per-request output cap. The request requires an expiry and a one-element
+`allowed_models` containing the same provider model. Set `disable_tools` to
+true for a model-only Run. Verify the echoed budget before distributing the
+returned key. Budgeted keys have a separate digest namespace so older gateways
+cannot authenticate them.
+
+Only qualify native OpenAI text routes with a pinned upstream revision, a
+verified provider context limit and exact USD token prices. Set the approved
+model metadata `responses_budget_profile` to `native-openai-text/v1` after
+verifying those facts. The gateway checks route identity at every request. It
+forces the default service tier, clamps output, and refuses incompatible inputs,
+hosted tools, background requests, unqualified pricing and alternative API
+operations. A tool-disabled key also removes client tool definitions and forces
+the provider's no-tool selection.
+
+Before admitting a provider request, PostgreSQL atomically debits the
+conservative input-context and output cost bound from the key's lifetime
+budget and records the reservation. Concurrent requests share the same balance
+across gateway instances. Expiry and revocation are checked on that write.
+Failed or ambiguous requests keep their full debit. Redis monthly accounting
+remains independent of this lifetime cap.
+
+Use `PUT /admin/keys/{id}` with `{"enabled":false}` to stop new reservations
+and keep the receipt. Then read `GET /admin/keys/{id}`. The
+`responses_reserved_nano_usd` field reports the total debit.
+`responses_budget_usage` contains `total_requests`, `unmeasured_requests`, and
+`measured_nano_usd`. Only treat measured cost as complete when the key is
+disabled and `unmeasured_requests` is zero. Retain the conservative debit for
+an interrupted response even when the provider supplies partial usage.

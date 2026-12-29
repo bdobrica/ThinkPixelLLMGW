@@ -218,6 +218,20 @@ func (d *Dependencies) handleResponses(w http.ResponseWriter, r *http.Request) {
 		writeResponsesError(w, http.StatusInternalServerError, nil, "server_error", "invalid API key identity")
 		return
 	}
+	var measureCost func(*responses.Usage)
+	if apiKey.ResponsesBudget != nil {
+		dispatchID, err := uuid.Parse(requestID)
+		if err != nil {
+			writeResponsesError(w, http.StatusInternalServerError, nil, "server_error", "invalid gateway request identity")
+			return
+		}
+		if !d.reserveResponsesBudget(w, r, owner, dispatchID, apiKey.ResponsesBudget, request, provider, providerModel, details, isTranslated) {
+			return
+		}
+		measureCost = func(usage *responses.Usage) {
+			d.measureResponsesCost(r.Context(), owner, dispatchID, *request, details.Model, usage)
+		}
+	}
 	options := responses.CreateOptions{
 		Owner:            owner,
 		ProviderModel:    providerModel,
@@ -231,7 +245,7 @@ func (d *Dependencies) handleResponses(w http.ResponseWriter, r *http.Request) {
 		options.Transport = nativeResponsesTransport{provider: nativeProvider}
 	}
 	if request.Stream {
-		d.handleResponsesStream(w, r, start, requestID, apiKey.ID, apiKey.Name, apiKey.Tags, provider, providerModel, *request, details, options, isTranslated)
+		d.handleResponsesStream(w, r, start, requestID, apiKey.ID, apiKey.Name, apiKey.Tags, provider, providerModel, *request, details, options, isTranslated, measureCost)
 		return
 	}
 	var (
@@ -251,6 +265,9 @@ func (d *Dependencies) handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	usage := result.Usage
+	if measureCost != nil {
+		measureCost(usage)
+	}
 	actualCost := 0.0
 	if usage != nil {
 		actualCost = details.CalculateCost(billableUsageRecord(provider.Type(), usage.InputTokens, usage.OutputTokens,
@@ -297,6 +314,7 @@ func (d *Dependencies) handleResponsesStream(
 	details *storage.ModelWithDetails,
 	options responses.CreateOptions,
 	translated bool,
+	measureCost func(*responses.Usage),
 ) {
 	providerType := provider.Type()
 	flusher, ok := w.(http.Flusher)
@@ -337,6 +355,9 @@ func (d *Dependencies) handleResponsesStream(
 	inputTokens, outputTokens, cachedTokens, reasoningTokens := 0, 0, 0, 0
 	actualCost := 0.0
 	if summary.UsageReported && summary.Usage != nil {
+		if measureCost != nil && summary.Completed {
+			measureCost(summary.Usage)
+		}
 		inputTokens = summary.Usage.InputTokens
 		outputTokens = summary.Usage.OutputTokens
 		cachedTokens = summary.Usage.InputTokensDetails.CachedTokens

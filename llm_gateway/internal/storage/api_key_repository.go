@@ -36,7 +36,8 @@ func (r *APIKeyRepository) GetByHash(ctx context.Context, keyHash string) (*mode
 	var key models.APIKey
 	query := `
 		SELECT id, name, key_hash, allowed_models, rate_limit_per_minute, 
-		       monthly_budget_nano_usd, enabled, expires_at, created_at, updated_at
+		       monthly_budget_nano_usd, enabled, expires_at, created_at, updated_at,
+		       responses_budget, responses_reserved_nano_usd
 		FROM api_keys
 		WHERE key_hash = $1 AND enabled = true
 	`
@@ -68,7 +69,8 @@ func (r *APIKeyRepository) GetByID(ctx context.Context, id uuid.UUID) (*models.A
 	var key models.APIKey
 	query := `
 		SELECT id, name, key_hash, allowed_models, rate_limit_per_minute,
-		       monthly_budget_nano_usd, enabled, expires_at, created_at, updated_at
+		       monthly_budget_nano_usd, enabled, expires_at, created_at, updated_at,
+		       responses_budget, responses_reserved_nano_usd
 		FROM api_keys
 		WHERE id = $1
 	`
@@ -135,11 +137,18 @@ func (r *APIKeyRepository) Create(ctx context.Context, key *models.APIKey) error
 		return fmt.Errorf("invalid API key budget: %w", err)
 	}
 
-	err := r.db.conn.QueryRowxContext(
-		ctx, query,
-		key.ID, key.Name, key.KeyHash, key.AllowedModels, key.RateLimitPerMinute,
-		key.MonthlyBudgetNanoUSD, key.Enabled, key.ExpiresAt,
-	).Scan(&key.CreatedAt, &key.UpdatedAt)
+	args := []any{key.ID, key.Name, key.KeyHash, key.AllowedModels, key.RateLimitPerMinute,
+		key.MonthlyBudgetNanoUSD, key.Enabled, key.ExpiresAt}
+	if key.ResponsesBudget != nil {
+		query = `
+			INSERT INTO api_keys (id, name, key_hash, allowed_models, rate_limit_per_minute,
+			                      monthly_budget_nano_usd, enabled, expires_at, responses_budget)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb)
+			RETURNING created_at, updated_at
+		`
+		args = append(args, string(key.ResponsesBudget))
+	}
+	err := r.db.conn.QueryRowxContext(ctx, query, args...).Scan(&key.CreatedAt, &key.UpdatedAt)
 
 	if err != nil {
 		return fmt.Errorf("failed to create API key: %w", err)
@@ -229,7 +238,8 @@ func (r *APIKeyRepository) Delete(ctx context.Context, id uuid.UUID) error {
 func (r *APIKeyRepository) List(ctx context.Context, limit, offset int) ([]*models.APIKey, error) {
 	query := `
 		SELECT id, name, key_hash, allowed_models, rate_limit_per_minute,
-		       monthly_budget_nano_usd, enabled, expires_at, created_at, updated_at
+		       monthly_budget_nano_usd, enabled, expires_at, created_at, updated_at,
+		       responses_budget, responses_reserved_nano_usd
 		FROM api_keys
 		ORDER BY created_at DESC
 		LIMIT $1 OFFSET $2
@@ -349,4 +359,69 @@ func (r *APIKeyRepository) ReplaceTags(ctx context.Context, apiKeyID uuid.UUID, 
 // InvalidateCache removes an API key from the cache
 func (r *APIKeyRepository) InvalidateCache(keyHash string) {
 	r.cache.Delete(keyHash)
+}
+
+// ReserveResponsesCost atomically debits the execution key before provider
+// dispatch. Expiry and revocation are checked against the database, not the cache.
+func (r *APIKeyRepository) ReserveResponsesCost(ctx context.Context, id, requestID uuid.UUID, cost models.NanoUSD) (bool, error) {
+	if id == uuid.Nil || requestID == uuid.Nil || cost < 0 {
+		return false, fmt.Errorf("invalid Responses reservation")
+	}
+	result, err := r.db.conn.ExecContext(ctx, `
+		WITH debit AS (
+			UPDATE api_keys
+			SET responses_reserved_nano_usd = responses_reserved_nano_usd + $2
+			WHERE id = $1 AND enabled AND expires_at > clock_timestamp()
+			  AND responses_budget IS NOT NULL
+			  AND (responses_budget->>'limit_nano_usd')::bigint - responses_reserved_nano_usd >= $2
+			RETURNING id
+		)
+		INSERT INTO responses_budget_reservations (api_key_id, request_id, reserved_nano_usd)
+		SELECT id, $3, $2 FROM debit`, id, cost, requestID)
+	if err != nil {
+		return false, err
+	}
+	count, err := result.RowsAffected()
+	return count == 1, err
+}
+
+// MeasureResponsesCost records a complete provider observation without
+// releasing the conservative debit. A missing measurement remains unknown.
+func (r *APIKeyRepository) MeasureResponsesCost(ctx context.Context, id, requestID uuid.UUID, cost models.NanoUSD) error {
+	_, err := r.db.conn.ExecContext(ctx, `
+		UPDATE responses_budget_reservations SET measured_nano_usd = $3
+		WHERE api_key_id = $1 AND request_id = $2 AND measured_nano_usd IS NULL
+		  AND $3 BETWEEN 0 AND reserved_nano_usd`, id, requestID, cost)
+	return err
+}
+
+type ResponsesBudgetUsage struct {
+	TotalRequests      int64          `db:"total_requests" json:"total_requests"`
+	UnmeasuredRequests int64          `db:"unmeasured_requests" json:"unmeasured_requests"`
+	MeasuredNanoUSD    models.NanoUSD `db:"measured_nano_usd" json:"measured_nano_usd"`
+}
+
+func (r *APIKeyRepository) ResponsesBudgetUsage(ctx context.Context, id uuid.UUID) (ResponsesBudgetUsage, error) {
+	var usage ResponsesBudgetUsage
+	err := r.db.conn.GetContext(ctx, &usage, `
+		SELECT count(*) AS total_requests,
+		       count(*) FILTER (WHERE measured_nano_usd IS NULL) AS unmeasured_requests,
+		       COALESCE(sum(measured_nano_usd), 0)::bigint AS measured_nano_usd
+		FROM responses_budget_reservations WHERE api_key_id = $1`, id)
+	return usage, err
+}
+
+// DisableResponsesBudget preserves budget receipts and atomically cuts off
+// future reservations. Concurrent request admission rechecks enabled state.
+func (r *APIKeyRepository) DisableResponsesBudget(ctx context.Context, key *models.APIKey) error {
+	err := r.db.conn.QueryRowxContext(ctx, `
+		UPDATE api_keys SET enabled=false, updated_at=clock_timestamp()
+		WHERE id = $1 AND responses_budget IS NOT NULL
+		RETURNING updated_at, responses_reserved_nano_usd`, key.ID).Scan(&key.UpdatedAt, &key.ResponsesReserved)
+	if err != nil {
+		return err
+	}
+	key.Enabled = false
+	r.cache.Delete(key.KeyHash)
+	return nil
 }

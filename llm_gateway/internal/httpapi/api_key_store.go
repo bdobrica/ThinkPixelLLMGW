@@ -2,9 +2,12 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"strings"
 
 	"llm_gateway/internal/auth"
+	"llm_gateway/internal/models"
 	"llm_gateway/internal/storage"
 	"llm_gateway/internal/utils"
 )
@@ -25,6 +28,10 @@ func NewDatabaseAPIKeyStore(repo *storage.APIKeyRepository) *DatabaseAPIKeyStore
 func (s *DatabaseAPIKeyStore) Lookup(ctx context.Context, plaintextKey string) (*auth.APIKeyRecord, error) {
 	// Hash the plaintext key
 	hashedKey := utils.HashPassword(plaintextKey)
+	bounded := strings.HasPrefix(plaintextKey, models.ResponsesBudgetKeyPrefix)
+	if bounded {
+		hashedKey = models.BoundedKeyHash(hashedKey)
+	}
 
 	// Look up in database (with caching)
 	apiKey, err := s.repo.GetByHash(ctx, hashedKey)
@@ -45,5 +52,12 @@ func (s *DatabaseAPIKeyStore) Lookup(ctx context.Context, plaintextKey string) (
 		Revoked:            !apiKey.Enabled || apiKey.IsExpired(), // Revoked if disabled or expired
 	}
 
+	if bounded {
+		var budget models.ResponsesBudget
+		if json.Unmarshal(apiKey.ResponsesBudget, &budget) != nil || !budget.Valid() {
+			return nil, auth.ErrKeyNotFound
+		}
+		record.ResponsesBudget = &budget
+	}
 	return record, nil
 }

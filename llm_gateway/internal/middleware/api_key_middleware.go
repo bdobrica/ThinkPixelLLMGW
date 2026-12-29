@@ -57,6 +57,11 @@ func APIKeyMiddleware(store auth.APIKeyStore) func(http.Handler) http.Handler {
 				return
 			}
 
+			if keyRecord.ResponsesBudget != nil && r.URL.Path != "/v1/responses" {
+				utils.RespondWithError(w, http.StatusForbidden, "Key is scoped to Responses creation")
+				return
+			}
+
 			// Add the key record to the request context
 			ctx = context.WithValue(r.Context(), APIKeyRecordKey, keyRecord)
 			next.ServeHTTP(w, r.WithContext(ctx))

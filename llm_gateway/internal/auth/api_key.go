@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 
+	"llm_gateway/internal/models"
 	"llm_gateway/internal/utils"
 )
 
@@ -15,6 +16,7 @@ type APIKeyRecord struct {
 	RateLimitPerMinute int
 	Tags               map[string]string
 	Revoked            bool
+	ResponsesBudget    *models.ResponsesBudget
 }
 
 // AllowsModel checks whether this key may call a given model/alias.
