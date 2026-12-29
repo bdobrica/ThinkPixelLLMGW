@@ -144,6 +144,8 @@ The BFF pytest suite and frontend component tests run in CI.
 
 `.github/workflows/ci.yml` runs the commands above on pushes to `main` and on pull requests. It also checks Go formatting/vet, runs unit tests with the race detector, validates the frontend and BFF, builds the Docker image, and performs a complete migration round trip. These checks do not use an OpenAI key or make provider requests.
 
+`.github/workflows/release.yml` runs the full CI verification workflow and publishes multi-architecture (`linux/amd64`, `linux/arm64`) gateway images to `quay.io/bdobrica/thinkpixelllmgw` on semver `v*` tag pushes or manual `workflow_dispatch` runs (using repository secrets `QUAY_USERNAME` and `QUAY_PASSWORD`). Stable tags publish `:<tag>`, `:sha-<12-char-sha>`, and `:latest`; pre-release tags (such as `v0.1.0-rc.1`) publish `:<tag>` and `:sha-<12-char-sha>` without moving `:latest`.
+
 The broader release matrix, live-provider qualification, security scans, resilience exercises, and restore/reconciliation evidence are documented in [Release qualification](release-qualification.md).
 
 ## Troubleshooting
