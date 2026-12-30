@@ -179,10 +179,14 @@ func TestCreateNativeStreamRewritesIDsPersistsStateAndStreamsFrames(t *testing.T
 			t.Fatalf("event %d has sequence_number %d, want %d", i, ev.SequenceNumber(), i)
 		}
 	}
+	rsAdded := events[1].(*OutputItemEvent)
 	msgAdded := events[4].(*OutputItemEvent)
 	msgDelta := events[6].(*TextDeltaEvent)
 	completed := events[10].(*ResponseEvent)
-	if !strings.HasPrefix(msgAdded.Item.ID, "item_") || msgAdded.Item.ID != msgDelta.ItemID || completed.Response.Output[1].ID != msgAdded.Item.ID {
+	if !strings.HasPrefix(rsAdded.Item.ID, "rs_") || rsAdded.Item.ID == "rs_up_1" || completed.Response.Output[0].ID != rsAdded.Item.ID {
+		t.Fatalf("rewritten reasoning item IDs inconsistent: added=%q completed=%q", rsAdded.Item.ID, completed.Response.Output[0].ID)
+	}
+	if !strings.HasPrefix(msgAdded.Item.ID, "msg_") || msgAdded.Item.ID == "msg_up_1" || msgAdded.Item.ID != msgDelta.ItemID || completed.Response.Output[1].ID != msgAdded.Item.ID {
 		t.Fatalf("rewritten message item IDs inconsistent: added=%q delta=%q completed=%q", msgAdded.Item.ID, msgDelta.ItemID, completed.Response.Output[1].ID)
 	}
 
@@ -385,12 +389,12 @@ func TestCreateNativeStreamPreservesNamespaceAndCustomToolCallEvents(t *testing.
 		t.Fatalf("got %d events, want 10", len(events))
 	}
 	fnDone := events[4].(*OutputItemEvent)
-	if fnDone.Item.Namespace != "demo_ns" || fnDone.Item.ID == "fc_up_1" {
+	if fnDone.Item.Namespace != "demo_ns" || !strings.HasPrefix(fnDone.Item.ID, "fc_") || fnDone.Item.ID == "fc_up_1" {
 		t.Fatalf("namespaced function_call event corrupted: %#v", fnDone.Item)
 	}
 	customDelta := events[6].(*CustomToolCallInputEvent)
 	customDone := events[8].(*OutputItemEvent)
-	if customDelta.ItemID != customDone.Item.ID || customDone.Item.ID == "ctc_up_1" || customDone.Item.Namespace != "patch_ns" || customDone.Item.Input != "HELLO" {
+	if customDelta.ItemID != customDone.Item.ID || !strings.HasPrefix(customDone.Item.ID, "ctc_") || customDone.Item.ID == "ctc_up_1" || customDone.Item.Namespace != "patch_ns" || customDone.Item.Input != "HELLO" {
 		t.Fatalf("custom_tool_call stream corrupted: delta=%#v done=%#v", customDelta, customDone.Item)
 	}
 	completed := events[9].(*ResponseEvent)

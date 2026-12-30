@@ -455,7 +455,7 @@ func (r *nativeStreamRewriter) rewriteOutputItem(item *OutputItem) error {
 	if item.ID == "" {
 		return errors.New("provider output item omitted id")
 	}
-	mapped, err := r.mapItemID(item.ID)
+	mapped, err := r.mapItemID(item.ID, item.Type)
 	if err != nil {
 		return err
 	}
@@ -463,11 +463,11 @@ func (r *nativeStreamRewriter) rewriteOutputItem(item *OutputItem) error {
 	return nil
 }
 
-func (r *nativeStreamRewriter) mapItemID(upstreamID string) (string, error) {
+func (r *nativeStreamRewriter) mapItemID(upstreamID, itemType string) (string, error) {
 	if mapped, exists := r.itemIDs[upstreamID]; exists {
 		return mapped, nil
 	}
-	generated, err := r.ids.NewItemID()
+	generated, err := r.ids.NewItemIDForType(itemType)
 	if err != nil {
 		return "", err
 	}

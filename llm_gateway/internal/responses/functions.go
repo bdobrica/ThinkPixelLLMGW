@@ -81,7 +81,7 @@ func validateFunctionCalls(response *Response, parallelAllowed, assignIDs bool) 
 		}
 		seen[item.CallID] = struct{}{}
 		if assignIDs {
-			id, err := (IDGenerator{}).NewItemID()
+			id, err := (IDGenerator{}).NewItemIDForType(item.Type)
 			if err != nil {
 				return err
 			}
