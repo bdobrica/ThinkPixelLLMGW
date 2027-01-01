@@ -109,6 +109,7 @@ These settings configure the durable state repository and experimental Responses
 | `RESPONSES_RESERVATION_ORIGIN` | unset | Trusted adapter origin for a dedicated gated Responses deployment. Use HTTPS or literal loopback HTTP. |
 | `RESPONSES_RESERVATION_TOKEN_FILE` | unset | File containing the separate adapter credential. Required with the reservation origin. |
 | `RESPONSES_RESERVATION_TIMEOUT` | `5s` | Deadline for each model admission callback. |
+| `RESPONSES_RETRY_UNAVAILABLE` | `false` | On a gated deployment, allow one separately reserved retry on the same pinned route after upstream HTTP 503. |
 | `RESPONSES_RETENTION` | `720h` | TTL for responses created with `store: true` |
 | `RESPONSES_TRANSIENT_RETENTION` | `1h` | Recovery TTL for internal `store: false` lifecycle rows; they are never retrievable or valid predecessors |
 | `RESPONSES_ORPHANED_AFTER` | `15m` | Age after which startup reconciliation terminalizes stale `in_progress` rows |

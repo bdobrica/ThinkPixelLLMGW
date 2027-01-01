@@ -168,3 +168,9 @@ provider call, retains the lifetime debit, and attempts to record zero measured
 cost for the skipped call and disable the key. Clients receive
 `model_reservation_denied`. XP and the governed runtime coordinate Run
 cancellation and compute release through their own APIs.
+
+`RESPONSES_RETRY_UNAVAILABLE=true` permits one retry on the same pinned route
+after an upstream HTTP 503, before a response stream opens. The gateway checks
+the monthly and lifetime budgets again and obtains new XP admission with a
+fresh dispatch ID. The first debit remains reserved even when no usage was
+reported.

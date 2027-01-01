@@ -49,29 +49,42 @@ func (d *Dependencies) reserveResponsesBudget(w http.ResponseWriter, r *http.Req
 			request.ParallelToolCalls = &parallel
 		}
 	}
+	if failure := d.reserveModelDispatch(r.Context(), owner, requestID, key, details, output); failure != nil {
+		writeResponsesError(w, failure.status, nil, failure.code, failure.message)
+		return false
+	}
+	return true
+}
+
+type modelDispatchFailure struct {
+	status        int
+	code, message string
+}
+
+func (e *modelDispatchFailure) Error() string { return e.message }
+
+func (d *Dependencies) reserveModelDispatch(ctx context.Context, owner, requestID uuid.UUID,
+	key *auth.APIKeyRecord, details *storage.ModelWithDetails, output int) *modelDispatchFailure {
 	cost, ok := details.ReserveResponsesCost(output)
 	if !ok {
-		writeResponsesError(w, http.StatusUnprocessableEntity, nil, "unsupported_budgeted_route", "route lacks qualified token pricing and limits")
-		return false
+		return &modelDispatchFailure{http.StatusUnprocessableEntity, "unsupported_budgeted_route", "route lacks qualified token pricing and limits"}
 	}
+	unavailable := &modelDispatchFailure{http.StatusServiceUnavailable, "budget_unavailable", "Responses budget unavailable"}
 	if d.DB == nil {
-		writeResponsesError(w, http.StatusServiceUnavailable, nil, "budget_unavailable", "Responses budget unavailable")
-		return false
+		return unavailable
 	}
 	keys := storage.NewAPIKeyRepository(d.DB)
-	reserved, err := keys.ReserveResponsesCost(r.Context(), owner, requestID, cost)
+	reserved, err := keys.ReserveResponsesCost(ctx, owner, requestID, cost)
 	if err != nil {
-		writeResponsesError(w, http.StatusServiceUnavailable, nil, "budget_unavailable", "Responses budget unavailable")
-		return false
+		return unavailable
 	}
 	if !reserved {
-		writeResponsesError(w, http.StatusPaymentRequired, nil, "execution_budget_exceeded", "Responses budget or key authority exhausted")
-		return false
+		return &modelDispatchFailure{http.StatusPaymentRequired, "execution_budget_exceeded", "Responses budget or key authority exhausted"}
 	}
-	if d.modelGate != nil && !d.modelGate.admit(r.Context(), key, requestID, cost, int64(details.MaxContextWindowTokens)+int64(output)) {
+	if d.modelGate != nil && !d.modelGate.admit(ctx, key, requestID, cost, int64(details.MaxContextWindowTokens)+int64(output)) {
 		// The lifetime debit stays conservative. This reservation has a known
 		// zero measured cost because no provider transport was invoked.
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), d.modelGate.client.Timeout)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), d.modelGate.client.Timeout)
 		defer cancel()
 		if err := keys.MeasureResponsesCost(ctx, owner, requestID, 0); err != nil {
 			responsesLogger.Warn("denied model reservation measurement unavailable", "request_id", requestID.String())
@@ -80,10 +93,9 @@ func (d *Dependencies) reserveResponsesBudget(w http.ResponseWriter, r *http.Req
 			responsesLogger.Warn("denied model key retirement unavailable", "request_id", requestID.String())
 		}
 		responsesLogger.Info("model reservation denied", "request_id", requestID.String(), "execution_id", key.Tags["execution_id"])
-		writeResponsesError(w, http.StatusPaymentRequired, nil, "model_reservation_denied", "model dispatch withheld by execution gate")
-		return false
+		return &modelDispatchFailure{http.StatusPaymentRequired, "model_reservation_denied", "model dispatch withheld by execution gate"}
 	}
-	return true
+	return nil
 }
 
 // Keep exactly the qualified client function. The caller still executes

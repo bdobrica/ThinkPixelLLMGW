@@ -104,6 +104,7 @@ type ResponsesConfig struct {
 	ReservationOrigin    string
 	ReservationTokenFile string
 	ReservationTimeout   time.Duration
+	RetryUnavailable     bool
 }
 
 func getEnvBool(key string, defaultValue bool) (bool, error) {
@@ -257,6 +258,10 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	retryUnavailable, err := getEnvBool("RESPONSES_RETRY_UNAVAILABLE", false)
+	if err != nil {
+		return nil, err
+	}
 
 	cfg := &Config{
 		HTTPPort:         port,
@@ -330,6 +335,7 @@ func Load() (*Config, error) {
 			ReservationOrigin:    os.Getenv("RESPONSES_RESERVATION_ORIGIN"),
 			ReservationTokenFile: os.Getenv("RESPONSES_RESERVATION_TOKEN_FILE"),
 			ReservationTimeout:   reservationTimeout,
+			RetryUnavailable:     retryUnavailable,
 		},
 	}
 	if cfg.RequestLogger.BodyMode != "none" && cfg.RequestLogger.BodyMode != "hash" && cfg.RequestLogger.BodyMode != "redacted" {

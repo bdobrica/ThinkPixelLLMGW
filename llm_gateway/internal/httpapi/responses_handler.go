@@ -24,12 +24,23 @@ import (
 var responsesLogger = utils.NewLogger("responses-handler", utils.Info)
 
 type nativeResponsesTransport struct {
-	provider    providers.ResponsesProvider
-	noRedirects bool
+	provider     providers.ResponsesProvider
+	noRedirects  bool
+	reserveRetry func(context.Context) error
 }
 
 func (t nativeResponsesTransport) CreateResponse(ctx context.Context, payload []byte, stream bool) (*responses.TransportResponse, error) {
-	result, err := t.provider.CreateResponse(ctx, providers.ResponsesRequest{Payload: payload, Stream: stream, NoRedirects: t.noRedirects})
+	request := providers.ResponsesRequest{Payload: payload, Stream: stream, NoRedirects: t.noRedirects}
+	result, err := t.provider.CreateResponse(ctx, request)
+	if err == nil && result.StatusCode == http.StatusServiceUnavailable && t.reserveRetry != nil {
+		if result.Stream != nil {
+			_ = result.Stream.Close()
+		}
+		if err := t.reserveRetry(ctx); err != nil {
+			return nil, err
+		}
+		result, err = t.provider.CreateResponse(ctx, request)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -226,6 +237,7 @@ func (d *Dependencies) handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var measureCost func(*responses.Usage)
+	var reserveRetry func(context.Context) error
 	if apiKey.ResponsesBudget != nil {
 		dispatchID, err := uuid.Parse(requestID)
 		if err != nil {
@@ -238,6 +250,19 @@ func (d *Dependencies) handleResponses(w http.ResponseWriter, r *http.Request) {
 		measureCost = func(usage *responses.Usage) {
 			d.measureResponsesCost(r.Context(), owner, dispatchID, *request, details.Model, usage)
 		}
+		if d.modelGate != nil && d.modelGate.retryUnavailable {
+			reserveRetry = func(ctx context.Context) error {
+				if !d.Billing.WithinBudget(ctx, apiKey.ID) {
+					return &modelDispatchFailure{http.StatusPaymentRequired, "budget_exceeded", "monthly budget exceeded"}
+				}
+				retryID := uuid.New()
+				if err := d.reserveModelDispatch(ctx, owner, retryID, apiKey, details, *request.MaxOutputTokens); err != nil {
+					return err
+				}
+				dispatchID = retryID
+				return nil
+			}
+		}
 	}
 	options := responses.CreateOptions{
 		Owner:            owner,
@@ -249,7 +274,7 @@ func (d *Dependencies) handleResponses(w http.ResponseWriter, r *http.Request) {
 	if isTranslated {
 		options.TranslatedTransport = translatedResponsesTransport{provider: provider, model: providerModel}
 	} else {
-		options.Transport = nativeResponsesTransport{provider: nativeProvider, noRedirects: d.modelGate != nil}
+		options.Transport = nativeResponsesTransport{provider: nativeProvider, noRedirects: d.modelGate != nil, reserveRetry: reserveRetry}
 	}
 	if request.Stream {
 		d.handleResponsesStream(w, r, start, requestID, apiKey.ID, apiKey.Name, apiKey.Tags, provider, providerModel, *request, details, options, isTranslated, measureCost)
@@ -445,6 +470,11 @@ func (d *Dependencies) handleResponsesStream(
 }
 
 func writeResponsesCreateError(w http.ResponseWriter, err error) {
+	var admission *modelDispatchFailure
+	if errors.As(err, &admission) {
+		writeResponsesError(w, admission.status, nil, admission.code, admission.message)
+		return
+	}
 	var upstream *responses.UpstreamError
 	if errors.As(err, &upstream) {
 		w.Header().Set("Content-Type", "application/json")

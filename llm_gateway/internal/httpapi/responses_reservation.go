@@ -20,13 +20,14 @@ import (
 )
 
 type modelReservationClient struct {
-	endpoint string
-	token    string
-	client   *http.Client
+	endpoint         string
+	token            string
+	client           *http.Client
+	retryUnavailable bool
 }
 
 func newModelReservationClient(cfg config.ResponsesConfig) (*modelReservationClient, error) {
-	if cfg.ReservationOrigin == "" && cfg.ReservationTokenFile == "" {
+	if cfg.ReservationOrigin == "" && cfg.ReservationTokenFile == "" && !cfg.RetryUnavailable {
 		return nil, nil
 	}
 	invalid := errors.New("invalid Responses reservation origin or credential configuration")
@@ -54,6 +55,7 @@ func newModelReservationClient(cfg config.ResponsesConfig) (*modelReservationCli
 	}
 	return &modelReservationClient{
 		endpoint: origin.String() + "/v1/breakers/model-reservations", token: token,
+		retryUnavailable: cfg.RetryUnavailable,
 		client: &http.Client{Timeout: cfg.ReservationTimeout, Transport: &http.Transport{ForceAttemptHTTP2: true},
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}, nil
