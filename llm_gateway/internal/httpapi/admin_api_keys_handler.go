@@ -73,8 +73,9 @@ type APIKeyResponse struct {
 // APIKeyDetailResponse represents a detailed API key response with usage stats
 type APIKeyDetailResponse struct {
 	APIKeyResponse
-	UsageStats           UsageStats                    `json:"usage_stats"`
-	ResponsesBudgetUsage *storage.ResponsesBudgetUsage `json:"responses_budget_usage,omitempty"`
+	UsageStats                 UsageStats                    `json:"usage_stats"`
+	ResponsesBudgetUsage       *storage.ResponsesBudgetUsage `json:"responses_budget_usage,omitempty"`
+	ResponsesMeasuredFallbacks *int64                        `json:"responses_measured_fallbacks,omitempty"`
 }
 
 // APIKeyCreatedResponse represents the response when creating a new API key
@@ -323,6 +324,10 @@ func (h *AdminAPIKeysHandler) GetByID(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		response.ResponsesBudgetUsage = &usage
+		var budget models.ResponsesBudget
+		if json.Unmarshal(apiKey.ResponsesBudget, &budget) == nil && budget.SchemaVersion == models.ResponsesFallbackBudgetVersion {
+			response.ResponsesMeasuredFallbacks = &usage.MeasuredFallbacks
+		}
 	}
 
 	utils.RespondWithJSON(w, http.StatusOK, response)

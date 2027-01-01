@@ -164,22 +164,42 @@ func (d *Dependencies) handleResponses(w http.ResponseWriter, r *http.Request) {
 		writeResponsesValidationError(w, err)
 		return
 	}
-	provider, providerModel, detailsValue, err := d.Providers.ResolveModelWithDetails(r.Context(), request.Model)
-	if err != nil {
-		param := "model"
-		writeResponsesError(w, http.StatusBadRequest, &param, "model_not_found", "unknown model: "+request.Model)
-		return
-	}
-	if !apiKey.AllowsModel(providerModel) {
-		writeResponsesError(w, http.StatusForbidden, nil, "permission_denied", "API key not allowed to use this model")
-		return
+	var (
+		provider      providers.Provider
+		providerModel string
+		details       *storage.ModelWithDetails
+		fallback      bool
+	)
+	if budget := apiKey.ResponsesBudget; budget != nil && budget.Fallback != nil {
+		if request.Model != budget.ProviderModel || !apiKey.AllowsModel(request.Model) ||
+			request.PreviousResponseID != "" || d.modelGate != nil {
+			writeResponsesError(w, http.StatusForbidden, nil, "permission_denied", "pinned fallback requires an initial request on the approved model")
+			return
+		}
+		provider, providerModel, details, fallback, err = d.resolveBudgetFallback(r.Context(), budget)
+		if err != nil {
+			writeResponsesError(w, http.StatusServiceUnavailable, nil, "pinned_route_unavailable", errPinnedRoute.Error())
+			return
+		}
+	} else {
+		var detailsValue any
+		provider, providerModel, detailsValue, err = d.Providers.ResolveModelWithDetails(r.Context(), request.Model)
+		if err != nil {
+			param := "model"
+			writeResponsesError(w, http.StatusBadRequest, &param, "model_not_found", "unknown model: "+request.Model)
+			return
+		}
+		if !apiKey.AllowsModel(providerModel) {
+			writeResponsesError(w, http.StatusForbidden, nil, "permission_denied", "API key not allowed to use this model")
+			return
+		}
+		details, _ = detailsValue.(*storage.ModelWithDetails)
 	}
 	providerCaps, ok := responses.ProviderCapabilities(provider.Type())
 	if !ok {
 		writeResponsesUnsupported(w, "model", "selected provider does not support Responses")
 		return
 	}
-	details, _ := detailsValue.(*storage.ModelWithDetails)
 	if details == nil || details.Model == nil {
 		writeResponsesError(w, http.StatusInternalServerError, nil, "server_error", "model details unavailable")
 		return
@@ -244,7 +264,7 @@ func (d *Dependencies) handleResponses(w http.ResponseWriter, r *http.Request) {
 			writeResponsesError(w, http.StatusInternalServerError, nil, "server_error", "invalid gateway request identity")
 			return
 		}
-		if !d.reserveResponsesBudget(w, r, owner, dispatchID, apiKey, request, provider, providerModel, details, isTranslated) {
+		if !d.reserveResponsesBudget(w, r, owner, dispatchID, apiKey, request, provider, providerModel, details, isTranslated, fallback) {
 			return
 		}
 		measureCost = func(usage *responses.Usage) {
@@ -256,7 +276,7 @@ func (d *Dependencies) handleResponses(w http.ResponseWriter, r *http.Request) {
 					return &modelDispatchFailure{http.StatusPaymentRequired, "budget_exceeded", "monthly budget exceeded"}
 				}
 				retryID := uuid.New()
-				if err := d.reserveModelDispatch(ctx, owner, retryID, apiKey, details, *request.MaxOutputTokens); err != nil {
+				if err := d.reserveModelDispatch(ctx, owner, retryID, apiKey, details, *request.MaxOutputTokens, false); err != nil {
 					return err
 				}
 				dispatchID = retryID
@@ -274,7 +294,8 @@ func (d *Dependencies) handleResponses(w http.ResponseWriter, r *http.Request) {
 	if isTranslated {
 		options.TranslatedTransport = translatedResponsesTransport{provider: provider, model: providerModel}
 	} else {
-		options.Transport = nativeResponsesTransport{provider: nativeProvider, noRedirects: d.modelGate != nil, reserveRetry: reserveRetry}
+		options.Transport = nativeResponsesTransport{provider: nativeProvider, noRedirects: d.modelGate != nil ||
+			apiKey.ResponsesBudget != nil && apiKey.ResponsesBudget.Fallback != nil, reserveRetry: reserveRetry}
 	}
 	if request.Stream {
 		d.handleResponsesStream(w, r, start, requestID, apiKey.ID, apiKey.Name, apiKey.Tags, provider, providerModel, *request, details, options, isTranslated, measureCost)

@@ -19,6 +19,7 @@ services:
       - ./llm_gateway/migrations/20260712000005_admin_usage_indexes.up.sql:/docker-entrypoint-initdb.d/05_admin_usage_indexes.sql:ro
       - ./llm_gateway/migrations/20260824000006_responses_state.up.sql:/docker-entrypoint-initdb.d/06_responses_state.sql:ro
       - ./llm_gateway/migrations/20261229000007_responses_budget.up.sql:/docker-entrypoint-initdb.d/07_responses_budget.sql:ro
+      - ./llm_gateway/migrations/20270101000008_budgeted_fallback.up.sql:/docker-entrypoint-initdb.d/08_budgeted_fallback.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U gateway"]
       interval: 10s

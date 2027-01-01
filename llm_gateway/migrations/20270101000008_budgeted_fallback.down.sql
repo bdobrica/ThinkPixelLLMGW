@@ -1,0 +1,1 @@
+ALTER TABLE responses_budget_reservations DROP COLUMN used_fallback;

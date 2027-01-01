@@ -1,6 +1,6 @@
 # Database schema
 
-This document describes the schema produced by the committed PostgreSQL migrations in `llm_gateway/migrations`. The latest migration is `20261229000007_responses_budget`.
+This document describes the schema produced by the committed PostgreSQL migrations in `llm_gateway/migrations`. The latest migration is `20270101000008_budgeted_fallback`.
 
 ## Relationships
 

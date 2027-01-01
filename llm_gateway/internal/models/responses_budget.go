@@ -8,23 +8,31 @@ import (
 	"github.com/google/uuid"
 )
 
-// ResponsesBudget is an opt-in, lifetime model budget for a single exact route.
+// ResponsesBudget is an opt-in lifetime budget for exact native model routes.
 type ResponsesBudget struct {
-	SchemaVersion   string    `json:"schema_version"`
-	ProviderID      uuid.UUID `json:"provider_id"`
-	ModelID         uuid.UUID `json:"model_id"`
-	ProviderModel   string    `json:"provider_model"`
-	LimitNanoUSD    NanoUSD   `json:"limit_nano_usd"`
-	DisableTools    bool      `json:"disable_tools,omitempty"`
-	MaxOutputTokens int       `json:"max_output_tokens"`
-	ToolNamespace   string    `json:"tool_namespace,omitempty"`
-	ToolName        string    `json:"tool_name,omitempty"`
+	SchemaVersion   string                  `json:"schema_version"`
+	ProviderID      uuid.UUID               `json:"provider_id"`
+	ModelID         uuid.UUID               `json:"model_id"`
+	ProviderModel   string                  `json:"provider_model"`
+	LimitNanoUSD    NanoUSD                 `json:"limit_nano_usd"`
+	DisableTools    bool                    `json:"disable_tools,omitempty"`
+	MaxOutputTokens int                     `json:"max_output_tokens"`
+	ToolNamespace   string                  `json:"tool_namespace,omitempty"`
+	ToolName        string                  `json:"tool_name,omitempty"`
+	Fallback        *ResponsesFallbackRoute `json:"fallback,omitempty"`
+}
+
+type ResponsesFallbackRoute struct {
+	ProviderID    uuid.UUID `json:"provider_id"`
+	ModelID       uuid.UUID `json:"model_id"`
+	ProviderModel string    `json:"provider_model"`
 }
 
 const (
-	ResponsesBudgetVersion     = "1.0.0"
-	ResponsesToolBudgetVersion = "1.1.0"
-	ResponsesBudgetKeyPrefix   = "sk-budget-"
+	ResponsesBudgetVersion         = "1.0.0"
+	ResponsesToolBudgetVersion     = "1.1.0"
+	ResponsesFallbackBudgetVersion = "1.2.0"
+	ResponsesBudgetKeyPrefix       = "sk-budget-"
 )
 
 // BoundedKeyHash keeps these credentials unavailable to gateways that do not
@@ -32,6 +40,7 @@ const (
 func BoundedKeyHash(digest string) string { return "R" + digest[:63] }
 
 var budgetToolName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
+var fallbackModelName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 
 func (b ResponsesBudget) Valid() bool {
 	if b.ProviderID == uuid.Nil || b.ModelID == uuid.Nil || b.ProviderModel == "" ||
@@ -42,10 +51,15 @@ func (b ResponsesBudget) Valid() bool {
 	}
 	switch b.SchemaVersion {
 	case ResponsesBudgetVersion:
-		return b.ToolName == "" && b.ToolNamespace == ""
+		return b.Fallback == nil && b.ToolName == "" && b.ToolNamespace == ""
 	case ResponsesToolBudgetVersion:
-		return !b.DisableTools && budgetToolName.MatchString(b.ToolName) &&
+		return b.Fallback == nil && !b.DisableTools && budgetToolName.MatchString(b.ToolName) &&
 			(b.ToolNamespace == "" || budgetToolName.MatchString(b.ToolNamespace))
+	case ResponsesFallbackBudgetVersion:
+		f := b.Fallback
+		return b.DisableTools && b.ToolName == "" && b.ToolNamespace == "" && f != nil &&
+			f.ProviderID != uuid.Nil && f.ProviderID != b.ProviderID && f.ModelID != uuid.Nil && f.ModelID != b.ModelID &&
+			fallbackModelName.MatchString(b.ProviderModel) && fallbackModelName.MatchString(f.ProviderModel) && f.ProviderModel != b.ProviderModel
 	default:
 		return false
 	}

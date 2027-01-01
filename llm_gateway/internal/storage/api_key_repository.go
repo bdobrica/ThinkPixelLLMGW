@@ -364,6 +364,14 @@ func (r *APIKeyRepository) InvalidateCache(keyHash string) {
 // ReserveResponsesCost atomically debits the execution key before provider
 // dispatch. Expiry and revocation are checked against the database, not the cache.
 func (r *APIKeyRepository) ReserveResponsesCost(ctx context.Context, id, requestID uuid.UUID, cost models.NanoUSD) (bool, error) {
+	return r.reserveResponsesCost(ctx, id, requestID, cost, false)
+}
+
+func (r *APIKeyRepository) ReserveResponsesFallbackCost(ctx context.Context, id, requestID uuid.UUID, cost models.NanoUSD) (bool, error) {
+	return r.reserveResponsesCost(ctx, id, requestID, cost, true)
+}
+
+func (r *APIKeyRepository) reserveResponsesCost(ctx context.Context, id, requestID uuid.UUID, cost models.NanoUSD, fallback bool) (bool, error) {
 	if id == uuid.Nil || requestID == uuid.Nil || cost < 0 {
 		return false, fmt.Errorf("invalid Responses reservation")
 	}
@@ -373,11 +381,12 @@ func (r *APIKeyRepository) ReserveResponsesCost(ctx context.Context, id, request
 			SET responses_reserved_nano_usd = responses_reserved_nano_usd + $2
 			WHERE id = $1 AND enabled AND expires_at > clock_timestamp()
 			  AND responses_budget IS NOT NULL
+			  AND (NOT $4 OR responses_budget->>'schema_version' = '1.2.0')
 			  AND (responses_budget->>'limit_nano_usd')::bigint - responses_reserved_nano_usd >= $2
 			RETURNING id
 		)
-		INSERT INTO responses_budget_reservations (api_key_id, request_id, reserved_nano_usd)
-		SELECT id, $3, $2 FROM debit`, id, cost, requestID)
+		INSERT INTO responses_budget_reservations (api_key_id, request_id, reserved_nano_usd, used_fallback)
+		SELECT id, $3, $2, $4 FROM debit`, id, cost, requestID, fallback)
 	if err != nil {
 		return false, err
 	}
@@ -399,6 +408,7 @@ type ResponsesBudgetUsage struct {
 	TotalRequests      int64          `db:"total_requests" json:"total_requests"`
 	UnmeasuredRequests int64          `db:"unmeasured_requests" json:"unmeasured_requests"`
 	MeasuredNanoUSD    models.NanoUSD `db:"measured_nano_usd" json:"measured_nano_usd"`
+	MeasuredFallbacks  int64          `db:"measured_fallbacks" json:"-"`
 }
 
 func (r *APIKeyRepository) ResponsesBudgetUsage(ctx context.Context, id uuid.UUID) (ResponsesBudgetUsage, error) {
@@ -406,6 +416,7 @@ func (r *APIKeyRepository) ResponsesBudgetUsage(ctx context.Context, id uuid.UUI
 	err := r.db.conn.GetContext(ctx, &usage, `
 		SELECT count(*) AS total_requests,
 		       count(*) FILTER (WHERE measured_nano_usd IS NULL) AS unmeasured_requests,
+		       count(*) FILTER (WHERE used_fallback AND measured_nano_usd IS NOT NULL) AS measured_fallbacks,
 		       COALESCE(sum(measured_nano_usd), 0)::bigint AS measured_nano_usd
 		FROM responses_budget_reservations WHERE api_key_id = $1`, id)
 	return usage, err

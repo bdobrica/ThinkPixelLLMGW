@@ -148,6 +148,25 @@ Requests with input-level tool additions are refused in this profile. Model
 request reservations and retirement are the same as for other budgeted keys.
 The runtime's tool gateway independently authorizes and meters each invocation.
 
+### Pinned pre-dispatch fallback
+
+The zero-tool budget profile `1.2.0` adds a required `fallback` object with
+`provider_id`, `model_id`, and `provider_model`. An issuer approves two distinct
+native OpenAI text routes for the same execution. The key allowlist and client
+request name still identify the primary. LLMGW reads both route identities from
+the trusted catalog and chooses the backup only when the pinned primary provider
+is explicitly disabled. Lookup errors and upstream HTTP failures withhold the
+request. Provider continuation IDs remain scoped to their original route. This
+profile accepts initial Responses requests only.
+
+Each dispatch reserves the selected route's cost against the original key's
+single lifetime budget before provider traffic. The budget remains in USD
+nano-units. A fresh database needs migration `20270101000008` for reservation
+route evidence. The admin key detail adds `responses_measured_fallbacks` for
+1.2.0 keys. This count includes only alternate dispatches with a confirmed
+usage measurement. Retire the key and require zero unmeasured requests before
+using the count and total cost as execution evidence.
+
 ### Governed pre-dispatch reservation
 
 For a protected ThinkPixelXP lane, enable Responses on a dedicated gateway with

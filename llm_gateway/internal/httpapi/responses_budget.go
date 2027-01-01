@@ -18,10 +18,18 @@ import (
 // call. The saved debit is conservative even when delivery or usage is unknown.
 func (d *Dependencies) reserveResponsesBudget(w http.ResponseWriter, r *http.Request, owner, requestID uuid.UUID,
 	key *auth.APIKeyRecord, request *responses.CreateRequest, provider providers.Provider,
-	providerModel string, details *storage.ModelWithDetails, translated bool) bool {
+	providerModel string, details *storage.ModelWithDetails, translated, fallback bool) bool {
 	budget := key.ResponsesBudget
-	if translated || provider.Type() != "openai" || provider.ID() != budget.ProviderID.String() ||
-		details.ID != budget.ModelID || providerModel != budget.ProviderModel ||
+	pinned := models.ResponsesFallbackRoute{ProviderID: budget.ProviderID, ModelID: budget.ModelID, ProviderModel: budget.ProviderModel}
+	if fallback {
+		if budget.Fallback == nil {
+			writeResponsesError(w, http.StatusUnprocessableEntity, nil, "unsupported_budgeted_route", "fallback route must be pinned")
+			return false
+		}
+		pinned = *budget.Fallback
+	}
+	if translated || provider.Type() != "openai" || provider.ID() != pinned.ProviderID.String() ||
+		details.ID != pinned.ModelID || providerModel != pinned.ProviderModel ||
 		!budgetedTextRequest(request) {
 		writeResponsesError(w, http.StatusUnprocessableEntity, nil, "unsupported_budgeted_request", "request lacks a supported Responses cost bound")
 		return false
@@ -49,7 +57,7 @@ func (d *Dependencies) reserveResponsesBudget(w http.ResponseWriter, r *http.Req
 			request.ParallelToolCalls = &parallel
 		}
 	}
-	if failure := d.reserveModelDispatch(r.Context(), owner, requestID, key, details, output); failure != nil {
+	if failure := d.reserveModelDispatch(r.Context(), owner, requestID, key, details, output, fallback); failure != nil {
 		writeResponsesError(w, failure.status, nil, failure.code, failure.message)
 		return false
 	}
@@ -64,7 +72,7 @@ type modelDispatchFailure struct {
 func (e *modelDispatchFailure) Error() string { return e.message }
 
 func (d *Dependencies) reserveModelDispatch(ctx context.Context, owner, requestID uuid.UUID,
-	key *auth.APIKeyRecord, details *storage.ModelWithDetails, output int) *modelDispatchFailure {
+	key *auth.APIKeyRecord, details *storage.ModelWithDetails, output int, fallback bool) *modelDispatchFailure {
 	cost, ok := details.ReserveResponsesCost(output)
 	if !ok {
 		return &modelDispatchFailure{http.StatusUnprocessableEntity, "unsupported_budgeted_route", "route lacks qualified token pricing and limits"}
@@ -74,7 +82,11 @@ func (d *Dependencies) reserveModelDispatch(ctx context.Context, owner, requestI
 		return unavailable
 	}
 	keys := storage.NewAPIKeyRepository(d.DB)
-	reserved, err := keys.ReserveResponsesCost(ctx, owner, requestID, cost)
+	reserve := keys.ReserveResponsesCost
+	if fallback {
+		reserve = keys.ReserveResponsesFallbackCost
+	}
+	reserved, err := reserve(ctx, owner, requestID, cost)
 	if err != nil {
 		return unavailable
 	}

@@ -14,6 +14,11 @@ Adds status/time and model-name/time indexes used by the bounded administrative 
 
 Adds tenant-owned response envelopes, ordered items, predecessor links, and tool execution records. The migration is additive and its down migration removes all Responses state. Apply it before deploying a binary that enables `/v1/responses`. Back up and restore these tables with PostgreSQL; opaque reasoning state remains encrypted and requires the matching gateway encryption key after restore.
 
+## Budgeted fallback evidence (20270101000008)
+
+Adds a route-selection marker to Responses budget reservations. Apply it
+before deploying a gateway build that issues fallback budget keys.
+
 This directory contains SQL migrations for the ThinkPixelLLMGW database schema.
 
 ## Tools
