@@ -31,8 +31,9 @@ type ChatResponse struct {
 // implement the native Responses protocol receive the validated wire payload
 // without forcing Responses semantics through Provider.Chat.
 type ResponsesRequest struct {
-	Payload []byte
-	Stream  bool
+	NoRedirects bool
+	Payload     []byte
+	Stream      bool
 }
 
 type ResponsesResponse struct {

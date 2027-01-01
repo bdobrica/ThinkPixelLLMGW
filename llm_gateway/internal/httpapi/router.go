@@ -45,6 +45,7 @@ type Dependencies struct {
 	DB         *storage.DB
 	Encryption *storage.Encryption
 	Responses  *responses.Orchestrator
+	modelGate  *modelReservationClient
 
 	redisClient              *storage.RedisClient
 	billingQueue             queue.Queue
@@ -124,7 +125,11 @@ func appendCloseError(errs []error, name string, err error) []error {
 
 // NewRouter creates an HTTP router with all dependencies wired up
 func NewRouter(cfg *config.Config) (_ *http.ServeMux, deps *Dependencies, err error) {
-	deps = &Dependencies{}
+	gate, err := newModelReservationClient(cfg.Responses)
+	if err != nil {
+		return nil, nil, err
+	}
+	deps = &Dependencies{modelGate: gate}
 	defer func() {
 		if err != nil {
 			cleanupCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -392,7 +397,9 @@ func registerRoutes(mux *http.ServeMux, deps *Dependencies, cfg *config.Config) 
 
 	// OpenAI-compatible proxy endpoint - protected with API key middleware
 	apiKeyMiddleware := middleware.APIKeyMiddleware(deps.APIKeys)
-	mux.Handle("/v1/chat/completions", logRequest(apiKeyMiddleware(http.HandlerFunc(deps.handleChat))))
+	if deps.modelGate == nil {
+		mux.Handle("/v1/chat/completions", logRequest(apiKeyMiddleware(http.HandlerFunc(deps.handleChat))))
+	}
 	if cfg.Responses.Enabled {
 		mux.Handle("/v1/responses", logRequest(apiKeyMiddleware(http.HandlerFunc(deps.handleResponses))))
 		mux.Handle("/v1/responses/", logRequest(apiKeyMiddleware(http.HandlerFunc(deps.handleResponseResource))))

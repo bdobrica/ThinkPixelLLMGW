@@ -147,3 +147,24 @@ uses automatic tool choice when it is present, and turns off parallel calls.
 Requests with input-level tool additions are refused in this profile. Model
 request reservations and retirement are the same as for other budgeted keys.
 The runtime's tool gateway independently authorizes and meters each invocation.
+
+### Governed pre-dispatch reservation
+
+For a protected ThinkPixelXP lane, enable Responses on a dedicated gateway with
+its own model key store and set `RESPONSES_RESERVATION_ORIGIN` and
+`RESPONSES_RESERVATION_TOKEN_FILE`. This gateway accepts inference only through
+Responses with AR-issued, zero-tool budgeted keys. Use the same dedicated
+gateway for AR's key issuer and the sandbox's allowed model connection.
+
+After lifetime budget admission, the gateway sends a
+[governed reservation](https://github.com/bdobrica/ThinkPixelXP/blob/main/contracts/breakers/v1/governed.schema.json)
+with `schema_version: "1.0.0"` to the adapter's
+`POST /v1/breakers/model-reservations`. The AR execution and tenant IDs come
+from issuer-owned key tags. The body includes the gateway-generated request UUID,
+the context and output token ceiling, and the lifetime debit rounded up to USD
+micros. The separate bearer credential stays in the gateway. Only HTTP 204
+permits dispatch. On a denial or transport failure the gateway withholds the
+provider call, retains the lifetime debit, and attempts to record zero measured
+cost for the skipped call and disable the key. Clients receive
+`model_reservation_denied`. XP and the governed runtime coordinate Run
+cancellation and compute release through their own APIs.

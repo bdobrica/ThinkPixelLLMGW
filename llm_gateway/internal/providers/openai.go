@@ -250,6 +250,11 @@ func (p *OpenAIProvider) CreateResponse(ctx context.Context, req ResponsesReques
 	if req.Stream && p.streamClient != nil {
 		httpClient = p.streamClient
 	}
+	if req.NoRedirects {
+		boundedClient := *httpClient
+		boundedClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		httpClient = &boundedClient
+	}
 	resp, err := httpClient.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("Responses request failed: %w", err)

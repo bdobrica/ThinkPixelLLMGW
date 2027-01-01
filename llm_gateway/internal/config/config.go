@@ -93,14 +93,17 @@ type LoggingSinkConfig struct {
 }
 
 type ResponsesConfig struct {
-	Enabled            bool
-	Retention          time.Duration
-	TransientRetention time.Duration
-	OrphanedAfter      time.Duration
-	MaxChainDepth      int
-	MaxChainItems      int
-	MaxChainBytes      int
-	MaxChainTokens     int
+	Enabled              bool
+	Retention            time.Duration
+	TransientRetention   time.Duration
+	OrphanedAfter        time.Duration
+	MaxChainDepth        int
+	MaxChainItems        int
+	MaxChainBytes        int
+	MaxChainTokens       int
+	ReservationOrigin    string
+	ReservationTokenFile string
+	ReservationTimeout   time.Duration
 }
 
 func getEnvBool(key string, defaultValue bool) (bool, error) {
@@ -250,6 +253,10 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	reservationTimeout, err := requiredPositiveDuration("RESPONSES_RESERVATION_TIMEOUT", 5*time.Second)
+	if err != nil {
+		return nil, err
+	}
 
 	cfg := &Config{
 		HTTPPort:         port,
@@ -312,14 +319,17 @@ func Load() (*Config, error) {
 			PodName:       getEnvString("POD_NAME", "gateway-0"),
 		},
 		Responses: ResponsesConfig{
-			Enabled:            responsesEnabled,
-			Retention:          responseRetention,
-			TransientRetention: responseTransientRetention,
-			OrphanedAfter:      responseOrphanedAfter,
-			MaxChainDepth:      getEnvInt("RESPONSES_MAX_CHAIN_DEPTH", 64),
-			MaxChainItems:      getEnvInt("RESPONSES_MAX_CHAIN_ITEMS", 4096),
-			MaxChainBytes:      getEnvInt("RESPONSES_MAX_CHAIN_BYTES", 16<<20),
-			MaxChainTokens:     getEnvInt("RESPONSES_MAX_CHAIN_TOKENS", 128000),
+			Enabled:              responsesEnabled,
+			Retention:            responseRetention,
+			TransientRetention:   responseTransientRetention,
+			OrphanedAfter:        responseOrphanedAfter,
+			MaxChainDepth:        getEnvInt("RESPONSES_MAX_CHAIN_DEPTH", 64),
+			MaxChainItems:        getEnvInt("RESPONSES_MAX_CHAIN_ITEMS", 4096),
+			MaxChainBytes:        getEnvInt("RESPONSES_MAX_CHAIN_BYTES", 16<<20),
+			MaxChainTokens:       getEnvInt("RESPONSES_MAX_CHAIN_TOKENS", 128000),
+			ReservationOrigin:    os.Getenv("RESPONSES_RESERVATION_ORIGIN"),
+			ReservationTokenFile: os.Getenv("RESPONSES_RESERVATION_TOKEN_FILE"),
+			ReservationTimeout:   reservationTimeout,
 		},
 	}
 	if cfg.RequestLogger.BodyMode != "none" && cfg.RequestLogger.BodyMode != "hash" && cfg.RequestLogger.BodyMode != "redacted" {

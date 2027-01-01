@@ -23,10 +23,13 @@ import (
 
 var responsesLogger = utils.NewLogger("responses-handler", utils.Info)
 
-type nativeResponsesTransport struct{ provider providers.ResponsesProvider }
+type nativeResponsesTransport struct {
+	provider    providers.ResponsesProvider
+	noRedirects bool
+}
 
 func (t nativeResponsesTransport) CreateResponse(ctx context.Context, payload []byte, stream bool) (*responses.TransportResponse, error) {
-	result, err := t.provider.CreateResponse(ctx, providers.ResponsesRequest{Payload: payload, Stream: stream})
+	result, err := t.provider.CreateResponse(ctx, providers.ResponsesRequest{Payload: payload, Stream: stream, NoRedirects: t.noRedirects})
 	if err != nil {
 		return nil, err
 	}
@@ -133,6 +136,10 @@ func (d *Dependencies) handleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var raw json.RawMessage
+	if d.modelGate != nil && !governedModelKey(apiKey) {
+		writeResponsesError(w, http.StatusForbidden, nil, "permission_denied", "governed model key required")
+		return
+	}
 	if err := decodeJSONBodyLimited(w, r, &raw); err != nil {
 		status := http.StatusBadRequest
 		if isRequestBodyTooLarge(err) {
@@ -225,7 +232,7 @@ func (d *Dependencies) handleResponses(w http.ResponseWriter, r *http.Request) {
 			writeResponsesError(w, http.StatusInternalServerError, nil, "server_error", "invalid gateway request identity")
 			return
 		}
-		if !d.reserveResponsesBudget(w, r, owner, dispatchID, apiKey.ResponsesBudget, request, provider, providerModel, details, isTranslated) {
+		if !d.reserveResponsesBudget(w, r, owner, dispatchID, apiKey, request, provider, providerModel, details, isTranslated) {
 			return
 		}
 		measureCost = func(usage *responses.Usage) {
@@ -242,7 +249,7 @@ func (d *Dependencies) handleResponses(w http.ResponseWriter, r *http.Request) {
 	if isTranslated {
 		options.TranslatedTransport = translatedResponsesTransport{provider: provider, model: providerModel}
 	} else {
-		options.Transport = nativeResponsesTransport{provider: nativeProvider}
+		options.Transport = nativeResponsesTransport{provider: nativeProvider, noRedirects: d.modelGate != nil}
 	}
 	if request.Stream {
 		d.handleResponsesStream(w, r, start, requestID, apiKey.ID, apiKey.Name, apiKey.Tags, provider, providerModel, *request, details, options, isTranslated, measureCost)

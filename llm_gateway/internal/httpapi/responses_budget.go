@@ -7,6 +7,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"llm_gateway/internal/auth"
 	"llm_gateway/internal/models"
 	"llm_gateway/internal/providers"
 	"llm_gateway/internal/responses"
@@ -16,8 +17,9 @@ import (
 // reserveResponsesBudget runs after route resolution and before any provider
 // call. The saved debit is conservative even when delivery or usage is unknown.
 func (d *Dependencies) reserveResponsesBudget(w http.ResponseWriter, r *http.Request, owner, requestID uuid.UUID,
-	budget *models.ResponsesBudget, request *responses.CreateRequest, provider providers.Provider,
+	key *auth.APIKeyRecord, request *responses.CreateRequest, provider providers.Provider,
 	providerModel string, details *storage.ModelWithDetails, translated bool) bool {
+	budget := key.ResponsesBudget
 	if translated || provider.Type() != "openai" || provider.ID() != budget.ProviderID.String() ||
 		details.ID != budget.ModelID || providerModel != budget.ProviderModel ||
 		!budgetedTextRequest(request) {
@@ -56,15 +58,32 @@ func (d *Dependencies) reserveResponsesBudget(w http.ResponseWriter, r *http.Req
 		writeResponsesError(w, http.StatusServiceUnavailable, nil, "budget_unavailable", "Responses budget unavailable")
 		return false
 	}
-	reserved, err := storage.NewAPIKeyRepository(d.DB).ReserveResponsesCost(r.Context(), owner, requestID, cost)
+	keys := storage.NewAPIKeyRepository(d.DB)
+	reserved, err := keys.ReserveResponsesCost(r.Context(), owner, requestID, cost)
 	if err != nil {
 		writeResponsesError(w, http.StatusServiceUnavailable, nil, "budget_unavailable", "Responses budget unavailable")
 		return false
 	}
 	if !reserved {
 		writeResponsesError(w, http.StatusPaymentRequired, nil, "execution_budget_exceeded", "Responses budget or key authority exhausted")
+		return false
 	}
-	return reserved
+	if d.modelGate != nil && !d.modelGate.admit(r.Context(), key, requestID, cost, int64(details.MaxContextWindowTokens)+int64(output)) {
+		// The lifetime debit stays conservative. This reservation has a known
+		// zero measured cost because no provider transport was invoked.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), d.modelGate.client.Timeout)
+		defer cancel()
+		if err := keys.MeasureResponsesCost(ctx, owner, requestID, 0); err != nil {
+			responsesLogger.Warn("denied model reservation measurement unavailable", "request_id", requestID.String())
+		}
+		if stored, err := keys.GetByID(ctx, owner); err != nil || keys.DisableResponsesBudget(ctx, stored) != nil {
+			responsesLogger.Warn("denied model key retirement unavailable", "request_id", requestID.String())
+		}
+		responsesLogger.Info("model reservation denied", "request_id", requestID.String(), "execution_id", key.Tags["execution_id"])
+		writeResponsesError(w, http.StatusPaymentRequired, nil, "model_reservation_denied", "model dispatch withheld by execution gate")
+		return false
+	}
+	return true
 }
 
 // Keep exactly the qualified client function. The caller still executes
